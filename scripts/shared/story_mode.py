@@ -678,8 +678,12 @@ def _ask_windows(wins: List[List[Dict[str, Any]]], cfg: StoryModeConfig, chat: C
 
 def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Optional[StoryModeConfig] = None,
                    chat: Optional[Callable[..., Any]] = None, energy: Optional[Sequence[float]] = None,
-                   use_llm: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """-> (segments best first, meta). Never raises on a model problem: falls back to the local storytelling picks."""
+                   use_llm: bool = True, exclude: Optional[Sequence[Tuple[float, float]]] = None
+                   ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """-> (segments best first, meta). Never raises on a model problem: falls back to the local storytelling picks.
+    exclude («Ещё клипы»): [(start, end)] already delivered; a story > 30 % inside one is not offered again."""
+    from . import more_clips as _more
+    excl = [(float(a), float(b)) for a, b in (exclude or [])]
     cfg = cfg or StoryModeConfig()
     words, _ = normalize_words(raw_words)
     meta: Dict[str, Any] = {"version": STORY_VERSION, "prompt_version": PROMPT_VERSION,
@@ -724,13 +728,19 @@ def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Opt
                            selection_reason=f"{STORY_VERSION}: watch {st['watch']:.0f}; {st.get('conflict', '')} → "
                                             f"{st.get('twist', '')}")
                 cands.append(seg)
+        if excl:
+            kept, meta["more_dropped"] = _more.filter_new(cands, excl)
+            gone = {(c.get("story") or {}).get("series") for c in cands if not any(c is k for k in kept)}
+            # a split story goes together or not at all: one part already delivered -> the other parts stay out too
+            cands = [c for c in kept if not str((c.get("story") or {}).get("series") or "").startswith("split-")
+                     or (c.get("story") or {}).get("series") not in gone]
         meta.update(stories_valid=len(cands), stories_rejected=rejected,
                     stories_weak=sum(1 for c in cands if c["editor_score"] < cfg.good_watch))
         segs = assemble(cands, max_clips, cfg)
     if segs:
         meta["selection_method"] = "gemini_stories"
     else:
-        segs = _local(raw_words, words, sents, max_clips, cfg, energy, meta)
+        segs = _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl)
         meta["selection_method"] = "local_story"
     meta["selection_status"] = "ok" if segs else "no_candidates"
     meta["selected"] = [{"start": s["start"], "end": s["end"], "body_sec": s["body_sec"], "watch": s.get("editor_score"),
@@ -739,11 +749,13 @@ def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Opt
     return segs, meta
 
 
-def _local(raw_words, words, sents, max_clips, cfg, energy, meta) -> List[Dict[str, Any]]:
+def _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl=None) -> List[Dict[str, Any]]:
     """No model: the previous storytelling picks (cut_selection "story" strategy, local ranking) + pause jump cuts."""
     from .cut_selection import StoryConfig, select_story_clips
     top, smeta = select_story_clips(raw_words, max_clips, StoryConfig(strategy="story", energy=list(energy) if energy else None,
-                                                                      min_duration=cfg.min_sec, max_duration=cfg.max_sec))
+                                                                      min_duration=cfg.min_sec, max_duration=cfg.max_sec,
+                                                                      exclude=[list(r) for r in excl] if excl else None,
+                                                                      fresh_only=bool(excl)))
     meta["local"] = {k: smeta.get(k) for k in ("candidates", "selection_method", "selection_status")}
     starts = {round(s["start"], 3): s["id"] for s in sents}
     ends = {round(s["end"], 3): s["id"] for s in sents}

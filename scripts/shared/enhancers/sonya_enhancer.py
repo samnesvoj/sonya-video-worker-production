@@ -171,7 +171,10 @@ def enrich_video_for_mode(
         def _load_words():
             import json
             with open(precomputed, encoding="utf-8") as fh:
-                return json.load(fh).get("words", [])
+                data = json.load(fh)
+            if data.get("language"):            # «Ещё клипы»: the cached ASR of the same source keeps its language
+                result["asr_language"] = data["language"]
+            return data.get("words", [])
         _step("word_timestamps", 0.72, _load_words)
     elif _flag("WORD_LEVEL_SUBTITLES_ENABLED"):
         def _transcribe():
@@ -180,6 +183,11 @@ def enrich_video_for_mode(
             from scripts.shared import asr
             transcript = asr.transcribe(input_video_path, language=asr.job_language(params))
             result["asr_language"] = transcript.get("language")
+            try:                                # «Ещё клипы» reuses these words (scripts/shared/asr_cache.py)
+                from scripts.shared import asr_cache
+                asr_cache.remember(transcript.get("words", []), transcript.get("language"), transcript.get("backend"))
+            except Exception:  # noqa: BLE001 - a cache must never cost the job
+                pass
             # Return word-level list directly
             return transcript.get("words", [])
         _step("word_timestamps", 0.72, _transcribe)

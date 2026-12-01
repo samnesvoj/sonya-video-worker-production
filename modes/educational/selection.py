@@ -55,6 +55,9 @@ class EduConfig:
     min_gap_sec: float = 4.0             # two clips of a series never touch
     editor: bool = False                 # Gemini editor (needs a provider; off → local order)
     editor_pool: int = 24
+    # «Ещё клипы» (scripts/shared/more_clips.py): [(start, end)] already delivered; fresh_only = no unread fill
+    exclude: Optional[List[Tuple[float, float]]] = None
+    fresh_only: bool = False
 
 
 def _first_word(text: str) -> str:
@@ -231,6 +234,10 @@ def select_lesson_clips(words_raw: Sequence[Dict[str, Any]], cfg: Optional[EduCo
     cfg = cfg or EduConfig()
     ranked, meta = score_candidates(words_raw, cfg, v5_result)
     meta["llm"] = {"status": "off"}
+    if cfg.exclude:
+        from scripts.shared import more_clips
+        ranked, meta["more_dropped"] = more_clips.filter_new(ranked, cfg.exclude,
+                                                             bounds=lambda c: (c["start"], c["end"]))
     if not ranked:
         meta["selection_status"] = "no_candidates" if words_raw else "no_words"
         return [], meta
@@ -261,7 +268,7 @@ def select_lesson_clips(words_raw: Sequence[Dict[str, Any]], cfg: Optional[EduCo
         # the editor read these: a series is built from its approved pieces first, the unread ones only fill gaps
         approved = [c for c in ranked if c["id"] in verdicts and tier(c) >= 1.0]
         chosen = pick_series(approved, cfg.max_clips, cfg.min_gap_sec)
-        for c in pick_series(ranked, cfg.max_clips, cfg.min_gap_sec):
+        for c in ([] if cfg.fresh_only else pick_series(ranked, cfg.max_clips, cfg.min_gap_sec)):
             if len(chosen) >= cfg.max_clips:
                 break
             if c not in chosen and _free(c, chosen, cfg.min_gap_sec):
