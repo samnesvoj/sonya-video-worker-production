@@ -1,0 +1,37 @@
+/* «Ещё клипы» (2026-12-01) — glass2 family (= the «Войти в SONYA» modal): well + pill CTA, #0a0a0a/#fff alphas only.
+   Vars --g2-* come from /glass2.css (.g2-root). Hover only on real pointers. */
+.mc-box{margin:18px auto 6px;max-width:520px;width:100%;box-sizing:border-box;padding:16px 18px 14px;border-radius:22px;
+ background:var(--g2-well-bg);box-shadow:var(--g2-well-shadow);color:var(--g2-ink)!important;font-family:var(--g2-body);text-align:center}
+.mc-box *{color:inherit}
+.mc-title{margin:0 0 4px;font:400 15px/1.3 var(--g2-display);letter-spacing:.02em;color:var(--g2-ink)!important}
+.mc-sub{margin:0 0 12px;font-size:13px;line-height:1.45;color:var(--g2-ink-2)!important}
+.mc-cta{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:52px;box-sizing:border-box;padding:0 22px;
+ border:0;border-radius:999px;background:var(--g2-cta-bg)!important;box-shadow:var(--g2-cta-shadow)!important;color:var(--g2-ink)!important;
+ font:500 13px/1.2 var(--g2-display);letter-spacing:.08em;text-transform:uppercase;cursor:pointer;-webkit-tap-highlight-color:transparent;
+ transition:transform .16s cubic-bezier(.23,1,.32,1),background .2s ease}
+.mc-cta:active{transform:scale(.97)}
+.mc-cta:disabled{opacity:.55;cursor:default}
+.mc-cta:focus-visible{outline:2px solid var(--g2-focus);outline-offset:2px}
+@media (hover:hover) and (pointer:fine){.mc-cta:not(:disabled):hover{background:var(--g2-cta-bg-hi)!important}}
+.mc-price{display:block;margin-top:9px;font-size:12.5px;line-height:1.45;color:var(--g2-ink-2)!important}
+.mc-price.is-free{color:var(--g2-ink)!important}
+.mc-msg{display:block;margin-top:8px;font-size:12.5px;line-height:1.45;color:var(--g2-ink)!important}
+.mc-msg:empty{display:none}
+.mc-groups{display:grid;gap:16px;margin-top:18px}
+.mc-group{padding:14px 14px 16px;border-radius:22px;background:var(--g2-well-bg);box-shadow:var(--g2-well-shadow);color:var(--g2-ink)!important}
+.mc-group.is-new{box-shadow:var(--g2-well-shadow-hi)}
+.mc-ghead{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:2px 4px 10px}
+.mc-gname{margin:0;font:400 14px/1.3 var(--g2-display);letter-spacing:.04em;color:var(--g2-ink)!important}
+.mc-gmeta{font-size:12.5px;color:var(--g2-ink-2)!important;white-space:nowrap}
+.mc-note{margin:-4px 4px 10px;font-size:12.5px;line-height:1.45;color:var(--g2-ink-2)!important}
+.mc-bar{height:6px;border-radius:999px;background:var(--g2-track);overflow:hidden;margin:4px 4px 2px}
+.mc-bar>i{display:block;height:100%;width:8%;border-radius:inherit;background:var(--g2-fill);transition:width .6s cubic-bezier(.23,1,.32,1)}
+/* Работы: the child cards sit under their video, marked «Ещё клипы #N» */
+.gl-card.mc-child{margin-left:18px}
+.gl-card .mc-box{margin:12px 0 0;max-width:none}
+.gl-tag{display:inline-block;margin-left:6px;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:500;vertical-align:1px;
+ background:var(--g2-well-bg,rgba(255,255,255,.08));box-shadow:var(--g2-well-shadow,none)}
+@media (max-width:640px){.mc-box{padding:14px 14px 12px;border-radius:20px}.mc-group{padding:12px 10px 14px;border-radius:20px}
+ .gl-card.mc-child{margin-left:10px}.mc-cta{min-height:50px;padding:0 16px;letter-spacing:.06em}}
+@media (max-width:360px){.mc-cta{font-size:12px;letter-spacing:.04em}.mc-ghead{flex-wrap:wrap}}
+@media (prefers-reduced-motion:reduce){.mc-cta,.mc-bar>i{transition:none}}

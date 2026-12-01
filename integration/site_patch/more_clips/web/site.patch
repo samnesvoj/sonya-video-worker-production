@@ -1,0 +1,159 @@
+--- index.html	2026-12-01 04:32:30
++++ site/index.html	2026-12-01 09:36:03
+@@ -102,8 +102,9 @@
+ 	</style>
+ 	<link rel="stylesheet" href="night-ux.css?v=20261113">
+ 	<link rel="stylesheet" href="/glass2.css?v=20261123-glass2">
++	<link rel="stylesheet" href="/more/more-clips.css?v=20261201-more">
+ 	<link rel="stylesheet" href="/shared/growth.css?v=20261201-growth">
+-	<script src="app-shell.js?v=20261123-glass2" data-sx-page="cut"></script>
++	<script src="app-shell.js?v=20261201-more" data-sx-page="cut"></script>
+ 
+ 
+ <link rel="canonical" href="https://sonya.group/">
+@@ -1090,7 +1091,8 @@
+ 
+ 	<!-- Three.js for cinematic 3D sphere on processing page -->
+ 	<script src="/presets/presets-store.js?v=20261122-midroll"></script>
+-	<script src="app.js?v=20261123-midroll"></script>
++	<script src="app.js?v=20261201-more"></script>
++	<script src="/more/more-clips.js?v=20261201-more"></script>
+ 	<script type="module" src="sphere.js?v=20261006-perf1"></script>
+ 	<!-- Approved Chrome cloth backdrop for the processing page — see
+ 	     cloth/cloth-processing.js and #processing-cloth-host above. -->
+--- app.js	2026-11-27 16:29:49
++++ site/app.js	2026-12-01 09:35:47
+@@ -1589,6 +1589,8 @@
+       if (elements.resultHeadline) elements.resultHeadline.textContent = 'Видео готово';
+       if (elements.resultSub) elements.resultSub.textContent = msg;
+     }
++    // «Ещё клипы» (2026-12-01, /more/more-clips.js): groups «Ещё клипы #N» + the button under the result
++    try { if (window.SonyaMore && safeClips.length) window.SonyaMore.onResult(job); } catch (e) { /* the result itself stays */ }
+   }
+ 
+   // Reentrancy guard: btnNext2/btnGenerate (via simulateProcessing) AND the
+--- app-shell.js	2026-11-23 15:04:32
++++ site/app-shell.js	2026-12-01 09:36:03
+@@ -93,7 +93,7 @@
+ 			} },
+ 		{ id: 'gallery', name: 'Работы', title: 'Работы', group: 'library', kind: 'view', icon: 'works', accent: '#C9D3E0',
+ 			desc: 'Нарезки, трейлеры, клипы и генерации в одном месте',
+-			module: { global: 'SonyaGallery', css: ['/trailer/trailer.css', '/gallery/gallery.css?v=20261118-del'], js: ['/gallery/gallery.js?v=20261119-ytwait'] } },
++			module: { global: 'SonyaGallery', css: ['/trailer/trailer.css', '/gallery/gallery.css?v=20261201-more', '/more/more-clips.css?v=20261201-more'], js: ['/gallery/gallery.js?v=20261201-more'] } },
+ 		{ id: 'guide', name: 'Справочник', title: 'Справочник', group: 'library', kind: 'view', icon: 'guide', accent: '#B8C4D6',
+ 			desc: 'Как устроены приложения и режимы SONYA',
+ 			// Open to everyone. Sections deep-link as #/guide/<section>.
+--- gallery/gallery.js	2026-11-19 21:04:56
++++ site/gallery/gallery.js	2026-12-01 09:35:47
+@@ -47,19 +47,65 @@
+ 	window.SonyaGallery = { mount: function (el) {
+ 		el.innerHTML = "<div class=\"tr-app gl-app\"><header class=\"tr-head\"><h1 class=\"tr-title\">Работы</h1></header><div class=\"tr-main\"><div class=\"tr-center\"><div class=\"gl-list\" id=\"gl-list\"><div class=\"gl-empty\">Загружаем…</div></div></div></div></div>";
+ 		var list = el.querySelector("#gl-list");
++		var byId = {};
++		// «Ещё клипы» (2026-12-01): children right under their video, the button under every finished cut (/more/more-clips.js)
++		function moreOrder(jobs) {
++			var kids = {}, out = [];
++			jobs.forEach(function (j) { var r = j.more && j.more.index && j.more.root_job_id; if (r) (kids[r] = kids[r] || []).push(j); });
++			var seen = {};
++			jobs.forEach(function (j) {
++				if (seen[j.id]) return;
++				if (j.more && j.more.index && jobs.some(function (x) { return x.id === j.more.root_job_id; })) return;
++				out.push(j); seen[j.id] = 1;
++				(kids[j.id] || []).sort(function (a, b) { return b.more.index - a.more.index; }).forEach(function (k) { out.push(k); seen[k.id] = 1; });
++			});
++			return out;
++		}
++		function addMore() {
++			var M = window.SonyaMore;
++			if (!M) {
++				if (!document.getElementById("mc-js")) {
++					var sc = document.createElement("script"); sc.id = "mc-js"; sc.src = "/more/more-clips.js?v=20261201-more"; sc.onload = addMore;
++					document.head.appendChild(sc);
++					var ln = document.createElement("link"); ln.rel = "stylesheet"; ln.href = "/more/more-clips.css?v=20261201-more"; document.head.appendChild(ln);
++				}
++				return;
++			}
++			Array.prototype.forEach.call(list.querySelectorAll(".gl-card"), function (card) {
++				var j = byId[card.getAttribute("data-id")];
++				if (!j || card.querySelector(".mc-box")) return;
++				if (j.status !== "completed") { if (j.more && j.more.index && !DONE[j.status]) follow(card, j); return; }
++				if (!j.more || !j.more.available) return;
++				var b = M.box(j, function () { setTimeout(load, 700); }, { compact: true });
++				if (b) card.insertBefore(b, card.querySelector(".gl-body"));
++			});
++		}
++		function follow(card, j) {
++			var badge = card.querySelector(".gl-badge"), bar = document.createElement("div"), fill = document.createElement("i");
++			bar.className = "mc-bar g2-root"; bar.appendChild(fill); fill.style.width = (window.SonyaMore.step[j.status] || 10) + "%";
++			card.insertBefore(bar, card.querySelector(".gl-foot"));
++			window.SonyaMore.track(j.id, function (x) {
++				if (badge) badge.textContent = window.SonyaMore.statusText(String(x.status || ""));
++				fill.style.width = (window.SonyaMore.step[x.status] || 10) + "%";
++			}, function () { if (document.body.contains(list)) load(); });
++		}
+ 		function load() {
+ 			api("/generation/jobs?limit=50").then(function (d) {
+ 				var jobs = d.jobs || [];
+ 				if (!jobs.length) { list.innerHTML = "<div class=\"gl-empty\">Пока нет работ. Здесь появятся ваши нарезки и генерации.</div>"; return; }
++				jobs = moreOrder(jobs);
+ 				list.innerHTML = jobs.map(function (j) {
+ 					var s = ST[j.status] || ["В работе", "run"];
+-					return "<div class=\"gl-card\" data-id=\"" + esc(j.id) + "\" data-st=\"" + esc(j.status) + "\"><div class=\"gl-top\"><div><div class=\"gl-name\">" +
+-						esc(MODES[j.mode] || j.mode || "Задание") + "</div><div class=\"gl-meta\">" + esc(fmt(j.created_at)) + (j.clip_count ? " · клипов: " + esc(j.clip_count) : "") +
+-						"</div>" + (j.notice ? "<div class=\"gl-meta\">" + esc(j.notice) + "</div>" : "") + "</div><span class=\"gl-badge " + s[1] + "\">" + s[0] + "</span></div><div class=\"gl-foot\">" +
++					var mi = j.more && j.more.index;
++					return "<div class=\"gl-card" + (mi ? " mc-child" : "") + "\" data-id=\"" + esc(j.id) + "\" data-st=\"" + esc(j.status) + "\"><div class=\"gl-top\"><div><div class=\"gl-name\">" +
++						esc(MODES[j.mode] || j.mode || "Задание") + (mi ? "<span class=\"gl-tag\">Ещё клипы #" + esc(mi) + "</span>" : "") + "</div><div class=\"gl-meta\">" + esc(fmt(j.created_at)) + (j.clip_count ? " · клипов: " + esc(j.clip_count) : "") +
++						"</div>" + (j.notice ? "<div class=\"gl-meta\">" + esc(j.notice) + "</div>" : "") + (j.more && j.more.notice ? "<div class=\"gl-meta\">" + esc(j.more.notice) + "</div>" : "") + "</div><span class=\"gl-badge " + s[1] + "\">" + s[0] + "</span></div><div class=\"gl-foot\">" +
+ 						(j.status === "completed" ? "<button class=\"gl-btn gl-show\" type=\"button\">Показать клипы</button>" : "") +
+ 						(DONE[j.status] ? "<button class=\"gl-btn gl-del\" type=\"button\"><i class=\"fa-regular fa-trash-can\" aria-hidden=\"true\"></i> Удалить</button>" : "") +
+ 						"</div><div class=\"gl-body\"></div></div>";
+ 				}).join("");
++				byId = {}; jobs.forEach(function (j) { byId[j.id] = j; });
++				addMore();
+ 				var first = list.querySelector("[data-st=completed] .gl-show"); if (first) first.click();
+ 			}).catch(function (e) {
+ 				list.innerHTML = "<div class=\"gl-empty\">" + (e === 401 ? "Войдите в аккаунт, чтобы увидеть свои работы." : "Не удалось загрузить историю. Обновите страницу.") + "</div>";
+--- miniapp/index.html	2026-11-27 16:29:49
++++ site/miniapp/index.html	2026-12-01 14:09:11
+@@ -105,7 +105,8 @@
+ 	</style>
+ 	<link rel="stylesheet" href="/night-ux.css?v=20261113">
+ 	<link rel="stylesheet" href="/glass2.css?v=20261123-glass2">
+-	<script src="/app-shell.js?v=20261123-glass2" data-sx-page="cut"></script>
++	<link rel="stylesheet" href="/more/more-clips.css?v=20261201-more">
++	<script src="/app-shell.js?v=20261201-more" data-sx-page="cut"></script>
+ 
+ 
+ <link rel="canonical" href="https://sonya.group/">
+@@ -1090,7 +1091,8 @@
+ 
+ 	<!-- Three.js for cinematic 3D sphere on processing page -->
+ 	<script src="/presets/presets-store.js?v=20261122-midroll"></script>
+-	<script src="/app.js?v=20261123-midroll"></script>
++	<script src="/app.js?v=20261201-more"></script>
++	<script src="/more/more-clips.js?v=20261201-more"></script>
+ 	<script type="module" src="/sphere.js?v=20261006-perf1"></script>
+ 	<!-- Approved Chrome cloth backdrop for the processing page — see
+ 	     cloth/cloth-processing.js and #processing-cloth-host above. -->
+--- opencut.html	2026-11-23 04:48:14
++++ site/opencut.html	2026-12-01 14:13:47
+@@ -90,6 +90,6 @@
+ 	<script src="/shared/sonya-kit.js?v=20261006-editor4"></script>
+ 	<script src="/editor/editor-core.js?v=20261006-editor4"></script>
+ 	<script src="/editor/editor-app.js?v=20261118-fast"></script>
+-	<script src="/app-shell.js?v=20261123-trial" data-sx-page="editor" defer></script>
++	<script src="/app-shell.js?v=20261201-more" data-sx-page="editor" defer></script>
+ </body>
+ </html>
+--- streamer-mode.html	2026-11-23 04:48:14
++++ site/streamer-mode.html	2026-12-01 14:13:47
+@@ -65,7 +65,7 @@
+ 	<script src="shared/cookie-consent.js?v=1" defer></script>
+ 	<!-- SONYA App Shell — shared App Library (see app-shell.js). -->
+ 	<link rel="stylesheet" href="app-shell.css?v=20261118-home">
+-	<script src="app-shell.js?v=20261123-trial" data-sx-page="streamer"></script>
++	<script src="app-shell.js?v=20261201-more" data-sx-page="streamer"></script>
+ 	<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"SONYA Streamer","url":"https://sonya.group/streamer-mode.html","description":"Нарезка записи стрима на темы и вертикальные клипы с субтитрами, рекламными интеграциями и автоотбором.","applicationCategory":"MultimediaApplication","operatingSystem":"Web","inLanguage":"ru","isPartOf":{"@id":"https://sonya.group/#website"}}</script>
+ 	<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"SONYA","item":"https://sonya.group/"},{"@type":"ListItem","position":2,"name":"SONYA Streamer","item":"https://sonya.group/streamer-mode.html"}]}</script>
+ </head>

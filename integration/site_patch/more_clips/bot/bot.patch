@@ -1,0 +1,79 @@
+--- bot-live/bot/cut_texts.py	2026-11-23 05:01:28
++++ bot-new/bot/cut_texts.py	2026-12-01 09:36:55
+@@ -300,13 +300,21 @@
+     return f"Все {n} {plural(n, 'клип', 'клипа', 'клипов')} выше. Что дальше?" if n != 1 else "Клип выше. Что дальше?"
+ 
+ 
+-def final_keyboard(run, works_url: str) -> InlineKeyboardMarkup:
+-    return InlineKeyboardMarkup(inline_keyboard=[
+-        [B(text="Ещё нарезку", callback_data=cb(run.id, "again")),
+-         B(text="Открыть в Работах", url=works_url)],
+-    ])
++def final_keyboard(run, works_url: str, more_row: list | None = None) -> InlineKeyboardMarkup:
++    rows = [[B(text="Ещё нарезку", callback_data=cb(run.id, "again")),
++             B(text="Открыть в Работах", url=works_url)]]
++    if more_row:                       # «Ещё клипы» (2026-12-01): new moments of the same video, bot/handlers/more.py
++        rows.insert(0, more_row)
++    return InlineKeyboardMarkup(inline_keyboard=rows)
+ 
+ 
++def more_line(preview: dict | None) -> str:
++    if not preview or not preview.get("available"):
++        return ""
++    price = "бесплатно" if preview.get("free") else "спишется 1 обработка"
++    return f"\n«Ещё клипы» — новые моменты из этого же видео, без повторов ({price})."
++
++
+ def failed_text(run, reason: str) -> str:
+     return f"{header(run)}\n{mode_line(run)}\n\n<b>Не получилось.</b> {reason}"
+ 
+--- bot-live/bot/handlers/__init__.py	2026-11-22 15:02:02
++++ bot-new/bot/handlers/__init__.py	2026-12-01 14:14:41
+@@ -2,7 +2,7 @@
+ 
+ from aiogram import Router
+ 
+-from . import account, consent, cut, help, limit, notifications, payment, start
++from . import account, consent, cut, help, limit, more, notifications, payment, start
+ 
+ main_router = Router(name="main")
+ main_router.include_router(start.router)
+@@ -12,6 +12,7 @@
+ main_router.include_router(help.router)
+ main_router.include_router(payment.router)
+ main_router.include_router(notifications.router)
++main_router.include_router(more.router)  # «Ещё клипы» (2026-12-01): callback more:<job_id>
+ main_router.include_router(cut.router)  # last: links / videos / segment start
+ 
+ __all__ = ["main_router"]
+--- bot-live/bot/services/cut_api.py	2026-11-22 15:02:20
++++ bot-new/bot/services/cut_api.py	2026-12-01 09:36:55
+@@ -112,6 +112,10 @@
+     async def job(self, tg: int, job_id: str) -> dict:
+         return await self._post("job", {"telegram_user_id": tg, "job_id": job_id})
+ 
++    async def more(self, tg: int, job_id: str, key: str | None = None, preview: bool = False) -> dict:
++        """«Ещё клипы» (2026-12-01): a new job from the same video (preview=True: only the price / availability)."""
++        return await self._post("more", {"telegram_user_id": tg, "job_id": job_id, "key": key, "preview": preview})
++
+     async def checkout(self, tg: int, plan_id: str, key: str) -> dict:
+         return await self._post("checkout", {"telegram_user_id": tg, "plan_id": plan_id, "key": key}, timeout=45)
+ 
+--- bot-live/bot/services/cut_flow.py	2026-11-23 05:01:28
++++ bot-new/bot/services/cut_flow.py	2026-12-01 09:36:55
+@@ -474,5 +474,13 @@
+             run.state = "done"
+             self.runs.save(run)
+             await asyncio.sleep(1.5)                    # let the last clip land first
+-            await self.bot.send_message(run.chat_id, T.final_text(run),
+-                                        reply_markup=T.final_keyboard(run, run.extra.get("works_url") or SITE + "/#/works"))
++            preview = None
++            if run.clips and run.job_id and run.clip not in ("beep", "trailer"):
++                try:                            # «Ещё клипы» (2026-12-01): price of the next one, never fatal
++                    preview = await self.api.more(run.user_id, run.job_id, preview=True)
++                except Exception:  # noqa: BLE001
++                    preview = None
++            from ..handlers.more import more_row
++            await self.bot.send_message(run.chat_id, T.final_text(run) + T.more_line(preview),
++                                        reply_markup=T.final_keyboard(run, run.extra.get("works_url") or SITE + "/#/works",
++                                                                      more_row(run.job_id, preview)))
