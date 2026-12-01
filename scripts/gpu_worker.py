@@ -106,6 +106,7 @@ from scripts.prod_s3_storage import (
     upload_file,
 )
 from scripts.security import new_trace_id
+from scripts.shared import input_guard
 
 POLL_INTERVAL  = int(os.environ.get("WORKER_POLL_INTERVAL", "10"))
 STALE_INTERVAL = int(os.environ.get("WORKER_STALE_REQUEUE_INTERVAL", "300"))
@@ -869,7 +870,8 @@ def process_job(job: dict, worker_id: str) -> None:
     job_id  = job["id"]
     mode    = job["mode"]
     user_id = job["user_id"]
-    params  = job.get("params") or {}
+    # security 2026-11-28 (12a, second line): local-path dev hooks never come from a job (SONYA_DEV_PARAMS=1 keeps them)
+    params, _ = input_guard.sanitize_params(job.get("params") or {}, job_id=job_id)
     s3_input = job["s3_input_key"]
     trace_id = new_trace_id()
 
@@ -993,6 +995,19 @@ def process_job(job: dict, worker_id: str) -> None:
         except Exception as exc:
             _fail(job_id, "INPUT_DOWNLOAD_FAILED", str(exc), retry=True)
             return
+
+        # ── 1b. Is it a plain video? (no hls/concat/image/text demuxers, at least one video stream) ──
+        if mode != "sonya_gen":
+            try:
+                _media = input_guard.check_media(str(input_path))
+                if _media:
+                    logger.info("[worker] input media job_id=%s format=%s video_streams=%s",
+                                job_id, _media.get("format"), _media.get("video_streams"))
+            except input_guard.MediaRejected as exc:
+                logger.error("[security] input_rejected job_id=%s reason=%s detail=%s",
+                             job_id, exc.reason, exc.detail[:120])
+                _fail(job_id, exc.code, exc.message, retry=False)
+                return
 
         # ── 2. Ensure models ──────────────────────────────────────────────────
         _update_status(job_id, JOB_STATUS_MODEL_DOWNLOADING)

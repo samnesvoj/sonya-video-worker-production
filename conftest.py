@@ -15,6 +15,8 @@ os.environ.setdefault("CORS_ORIGINS", "https://testserver")
 os.environ.setdefault("AUTH_SECRET", "test-auth-secret-do-not-use-in-production")
 os.environ.setdefault("WORKER_SECRET", "test-worker-secret-do-not-use-in-production")
 os.environ.setdefault("TELEGRAM_WEBHOOK_SECRET", "test-telegram-webhook-secret-do-not-use-in-production")
+# process_job tests feed stub bytes as "the video"; tests/test_input_guard.py turns the real probe back on
+os.environ.setdefault("SONYA_INPUT_PROBE", "off")
 
 
 def pytest_configure(config):

@@ -539,6 +539,8 @@ def apply_to_outputs(output_dir: str, mode: str, params: Optional[Mapping[str, A
         return reports
     try:
         ad_path = str(fetch_ad(cfg["key"], Path(work_dir or out_dir.parent) / "midroll", download))
+        from scripts.shared.input_guard import check_media   # security 2026-11-28: no playlists/images as "the ad"
+        check_media(ad_path)
         ad = probe(ad_path)
         if not (AD_MIN_S <= ad["dur"] <= AD_MAX_S + 0.5):
             raise ValueError(f"ad length {ad['dur']:.1f} s")
