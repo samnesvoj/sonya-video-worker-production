@@ -218,3 +218,13 @@ def test_worker_reports_the_words_key_only_when_present(monkeypatch):
     client.complete_job("j", "k", 3, 10, [], word_timestamps_s3_key="users/u/jobs/j/virality/debug/asr_words.json")
     assert "word_timestamps_s3_key" not in sent[0][1]
     assert sent[1][1]["word_timestamps_s3_key"].endswith("asr_words.json")
+
+
+def test_claim_announces_more_clips_feature(monkeypatch):
+    """The API gives «Ещё клипы» jobs only to workers that announce it (an older release would repeat clips)."""
+    from scripts import gpu_worker as gw
+    sent = {}
+    c = gw._BackendAPIClient.__new__(gw._BackendAPIClient)
+    monkeypatch.setattr(c, "_post", lambda path, body: sent.update(path=path, body=body) or {"job": None}, raising=False)
+    assert c.claim_job(None, "w1", ["virality"]) is None
+    assert sent["path"] == "/api/worker/claim" and "more_clips" in sent["body"]["features"]

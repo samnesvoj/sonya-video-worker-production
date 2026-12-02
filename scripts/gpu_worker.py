@@ -321,6 +321,11 @@ def _worker_id() -> str:
 
 # ── API-mode backend client ────────────────────────────────────────────────────
 
+# Capabilities sent on every claim (API: scripts/prod_generation_api.py worker_claim). "more_clips" = exclude_ranges +
+# asr_words_s3_key are honoured (scripts/shared/more_clips.py, asr_cache.py), since 2026-12-01.
+WORKER_FEATURES = ("more_clips",)
+
+
 class _BackendAPIClient:
     """
     HTTP client for SONYA worker endpoints.
@@ -415,6 +420,9 @@ class _BackendAPIClient:
             body["job_id"] = job_id
         if modes:
             body["modes"] = modes
+        # what this release can do: the API gives «Ещё клипы» jobs (params.exclude_ranges) only to workers that say
+        # so -- a server that came up on an older release (release pointer unreadable) would repeat the clips
+        body["features"] = list(WORKER_FEATURES)
         data = self._post("/api/worker/claim", body)
         return data.get("job")
 
