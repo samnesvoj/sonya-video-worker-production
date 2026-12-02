@@ -68,6 +68,16 @@ def world(monkeypatch):
     monkeypatch.setattr(mc, "_segments_of", lambda jid: segs.get(jid, []))
     monkeypatch.setattr(prod_job_store, "_get_conn", lambda: _Conn(sql))
     monkeypatch.setattr(prod_s3_storage, "object_exists", lambda key: key == SRC)
+    monkeypatch.setattr(prod_s3_storage, "_bucket", lambda: "b")
+
+    class _S3:
+        def head_object(self, Bucket, Key):
+            if Key != SRC:
+                err = Exception("404")
+                err.response = {"Error": {"Code": "404"}}
+                raise err
+            return {}
+    monkeypatch.setattr(mc, "_fast_s3", lambda: _S3())
 
     def create(**kw):
         created.append(kw)
@@ -156,7 +166,12 @@ def test_no_history_and_gone_source(world, monkeypatch):
     assert e.value.status_code == 409 and e.value.detail["code"] == "no_history"
     world["segs"]["root"] = [(1.0, 20.0)]
     from scripts import prod_s3_storage
-    monkeypatch.setattr(prod_s3_storage, "object_exists", lambda key: False)
+    class _Gone:
+        def head_object(self, Bucket, Key):
+            err = Exception("404")
+            err.response = {"Error": {"Code": "404"}}
+            raise err
+    monkeypatch.setattr(mc, "_fast_s3", lambda: _Gone())
     with pytest.raises(HTTPException) as e:
         mc.create_more(USER, "root", "t")
     assert e.value.status_code == 410
@@ -222,3 +237,95 @@ def test_worker_complete_stores_only_own_words_key(monkeypatch):
     api._store_words_key({"id": "j", "user_id": U}, f"users/{U}/jobs/../x.json")
     api._store_words_key({"id": "j", "user_id": U}, None)
     assert len([s for s, _ in log if "word_timestamps_s3_key" in s]) == 1
+
+
+def test_segments_only_delivered_clips(monkeypatch):
+    """2026-12-01 live: 10 rendered, 5 uploaded (S3 SlowDown) -> only the 5 delivered are «already made»."""
+    import io
+    import json as _json
+    from scripts import prod_job_store, prod_s3_storage
+    segs = {"segments": [{"start": 10 * i, "end": 10 * i + 8, "file": "viral_clip_%02d.mp4" % i} for i in range(1, 5)]
+            + [{"start": 90, "end": 99, "file": None}]}
+    files = [{"s3_key": "users/u/jobs/j/virality/selected_segments.json", "file_type": "enrichment_json"},
+             {"s3_key": "users/u/jobs/j/virality/viral_clip_02.mp4", "file_type": "output"},
+             {"s3_key": "users/u/jobs/j/virality/viral_clip_03.mp4", "file_type": "output"},
+             {"s3_key": "users/u/jobs/j/virality/viral_clip_04_preview.mp4", "file_type": "preview"}]
+    body = _json.dumps(segs).encode()
+
+    class C:
+        def get_object(self, Bucket, Key):
+            return {"ContentLength": len(body), "Body": io.BytesIO(body)}
+    monkeypatch.setattr(prod_job_store, "list_job_files", lambda jid: files)
+    monkeypatch.setattr(mc, "_fast_s3", lambda: C())
+    monkeypatch.setattr(prod_s3_storage, "_bucket", lambda: "b")
+    assert mc._segments_of("j") == [(20.0, 28.0), (30.0, 38.0)]
+    files[:] = files[:1]                       # no output rows known -> every rendered clip counts
+    assert len(mc._segments_of("j")) == 4
+
+
+def test_failed_child_ranges_are_not_inherited(monkeypatch):
+    monkeypatch.setattr(mc, "_segments_of", lambda jid: [(10.0, 20.0)] if jid == "root" else [])
+    fam = [{"id": "root", "status": "completed", "params": {}},
+           {"id": "k1", "status": "failed", "params": {"exclude_ranges": [[30, 40], [50, 60]]}},
+           {"id": "k2", "status": "completed", "params": {"exclude_ranges": [[70, 80]]}}]
+    assert mc.delivered_ranges(fam) == [[10.0, 20.0], [70.0, 80.0]]
+
+
+def test_unreadable_history_refuses_instead_of_repeating(world, monkeypatch):
+    """2026-12-01 live: S3 SlowDown hid «Ещё клипы #1» -> #2 would repeat it. Now: 503, nothing created / debited."""
+    def boom(jid):
+        raise RuntimeError("SlowDown")
+    monkeypatch.setattr(mc, "_segments_of", boom)
+    with pytest.raises(HTTPException) as e:
+        mc.create_more(USER, "root", "t")
+    assert e.value.status_code == 503 and e.value.detail["code"] == "storage_busy"
+    assert not world["created"]
+
+
+def test_claim_gives_more_jobs_only_to_workers_with_the_feature(monkeypatch):
+    from fastapi.testclient import TestClient
+    from scripts import prod_generation_api as api
+    seen = []
+    monkeypatch.setattr(api, "claim_next_pending_job", lambda worker_id, modes=None, skip_more=False: seen.append(skip_more))
+    app = api.app
+    app.dependency_overrides[api.verify_worker_secret] = lambda: None
+    try:
+        c = TestClient(app)
+        assert c.post("/api/worker/claim", json={"worker_id": "w", "modes": ["virality"]}).json() == {"job": None}
+        c.post("/api/worker/claim", json={"worker_id": "w", "modes": ["virality"], "features": ["more_clips"]})
+    finally:
+        app.dependency_overrides.clear()
+    assert seen == [True, False]          # with the feature: the old call (no skip_more)
+
+
+def test_claim_sql_filters_more_jobs(monkeypatch):
+    from scripts import prod_job_store as st
+    sql = []
+
+    class Cur:
+        def execute(self, q, a=None):
+            sql.append((q, a))
+
+        def fetchone(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            return False
+
+    class Conn(Cur):
+        def cursor(self):
+            return Cur()
+
+        def close(self):
+            pass
+    monkeypatch.setattr(st, "_get_conn", lambda: Conn())
+    monkeypatch.setattr(st, "dedicated_enabled", lambda: False)
+    st.claim_next_pending_job("w", ["virality"], skip_more=True)
+    st.claim_next_pending_job("w", ["virality"])
+    assert "more_root_job_id" in sql[0][0] and "more_root_job_id" not in sql[1][0]
+    monkeypatch.setattr(st, "dedicated_enabled", lambda: True)
+    st.claim_next_pending_job("w", ["virality"], skip_more=True)
+    assert sql[-1][1]["skip_more"] is True and "more_root_job_id" in sql[-1][0]

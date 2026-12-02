@@ -1,0 +1,65 @@
+--- scripts/prod_job_store.py	2026-11-22 14:26:48
++++ scripts/prod_job_store.py	2026-12-01 16:04:44
+@@ -728,6 +728,7 @@
+  WHERE id = (
+     SELECT j.id FROM generation_jobs j
+      WHERE j.status = %(queued)s AND j.mode = ANY(%(modes)s)
++       AND (NOT %(skip_more)s OR NOT (j.params ? 'more_root_job_id'))
+        AND (NOT EXISTS (SELECT 1 FROM held)
+             OR (EXISTS (SELECT 1 FROM held WHERE ded)
+                 AND j.mode = ANY(%(ded_modes)s) AND j.user_id::text IN (SELECT uid FROM held WHERE ded))
+@@ -752,7 +753,7 @@
+             "ded_modes": dedicated_modes()}
+ 
+ 
+-def _claim_next_dedicated(worker_id: str, modes: List[str]) -> Optional[Dict[str, Any]]:
++def _claim_next_dedicated(worker_id: str, modes: List[str], skip_more: bool = False) -> Optional[Dict[str, Any]]:
+     conn = _get_conn()
+     try:
+         with conn:
+@@ -761,7 +762,7 @@
+                 now = _now()
+                 cur.execute(_CLAIM_DEDICATED_SQL, dict(dedicated_params(), wid=worker_id, active=list(_HOLDING_STATUSES),
+                                                        claimed=JOB_STATUS_CLAIMED, queued=JOB_STATUS_QUEUED, now=now,
+-                                                       modes=list(modes)))
++                                                       modes=list(modes), skip_more=bool(skip_more)))
+                 row = cur.fetchone()
+                 return dict(row) if row else None
+     finally:
+@@ -771,13 +772,17 @@
+ def claim_next_pending_job(
+     worker_id: str,
+     modes: Optional[List[str]] = None,
++    skip_more: bool = False,
+ ) -> Optional[Dict[str, Any]]:
+     """
+     Atomically claim the next queued job using FOR UPDATE SKIP LOCKED.
+     Transitions status: queued → claimed. SONYA_DEDICATED=on: the dedicated-server rule above (modes required).
++    skip_more (2026-12-01): the worker did not announce "more_clips" -> «Ещё клипы» jobs (params.more_root_job_id)
++    are left for a worker that honours exclude_ranges.
+     """
+     if modes and worker_id and dedicated_enabled():
+-        return _claim_next_dedicated(worker_id, list(modes))
++        return _claim_next_dedicated(worker_id, list(modes), skip_more=skip_more)
++    more_sql = " AND NOT (params ? 'more_root_job_id')" if skip_more else ""
+     conn = _get_conn()
+     try:
+         with conn:
+@@ -793,7 +798,7 @@
+                             updated_at = %s
+                         WHERE id = (
+                             SELECT id FROM generation_jobs
+-                            WHERE status = %s AND mode = ANY(%s)
++                            WHERE status = %s AND mode = ANY(%s)""" + more_sql + """
+                             ORDER BY queue_priority DESC, created_at ASC
+                             LIMIT 1
+                             FOR UPDATE SKIP LOCKED
+@@ -814,7 +819,7 @@
+                             updated_at = %s
+                         WHERE id = (
+                             SELECT id FROM generation_jobs
+-                            WHERE status = %s
++                            WHERE status = %s""" + more_sql + """
+                             ORDER BY queue_priority DESC, created_at ASC
+                             LIMIT 1
+                             FOR UPDATE SKIP LOCKED

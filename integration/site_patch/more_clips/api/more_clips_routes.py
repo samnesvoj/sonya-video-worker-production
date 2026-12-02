@@ -30,6 +30,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from starlette.concurrency import run_in_threadpool
 
 from scripts.rate_limiter import RateLimiter
 from scripts.security import get_current_user, new_trace_id, safe_error, verify_browser_origin
@@ -102,7 +103,29 @@ REASON_TEXT = {
     "source_gone": "Исходное видео больше не хранится — загрузите его заново.",
     "no_history": "Для этой старой нарезки нельзя узнать, какие моменты уже были, — загрузите видео заново.",
     "disabled": "«Ещё клипы» временно недоступны.",
+    "storage_busy": "Хранилище сейчас отвечает медленно — нажмите «Ещё клипы» ещё раз через пару минут. Ничего не списано.",
 }
+
+
+class StorageBusy(Exception):
+    """The list of delivered clips could not be read: never start a «more» job that might repeat them."""
+
+
+_FAST = {}
+
+
+def _fast_s3():
+    """S3 client for the few small reads here: short timeouts, few retries (the default client can hang for minutes
+    when the provider throttles -- 2026-12-01 SlowDown); same credentials as scripts/prod_s3_storage."""
+    if "c" not in _FAST:
+        import boto3
+        from botocore.config import Config
+        _FAST["c"] = boto3.client(
+            "s3", endpoint_url=os.environ.get("S3_ENDPOINT_URL", "").strip() or None,
+            aws_access_key_id=os.environ.get("S3_ACCESS_KEY_ID"), aws_secret_access_key=os.environ.get("S3_SECRET_ACCESS_KEY"),
+            region_name=os.environ.get("S3_REGION", "ru-1"),
+            config=Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 4, "mode": "standard"}))
+    return _FAST["c"]
 
 
 # ── the family of one video: the root job + its «more» children ────────────────────────────────────────────────────
@@ -181,18 +204,22 @@ def annotate(jobs: List[Dict[str, Any]], user_id: str) -> List[Dict[str, Any]]:
 def _segments_of(job_id: str) -> List[Tuple[float, float]]:
     """Delivered clips of one job: selected_segments.json (worker, scripts/shared/mode_output.py) -> [(start, end)]."""
     from scripts.prod_job_store import list_job_files
-    from scripts.prod_s3_storage import _bucket, _client
-    key = next((str(f["s3_key"]) for f in list_job_files(job_id)
-                if str(f.get("s3_key") or "").endswith("/" + SEGMENTS_FILE)), None)
+    from scripts.prod_s3_storage import _bucket
+    files = list_job_files(job_id)
+    key = next((str(f["s3_key"]) for f in files if str(f.get("s3_key") or "").endswith("/" + SEGMENTS_FILE)), None)
     if not key:
         return []
-    obj = _client().get_object(Bucket=_bucket(), Key=key)
+    # only what the user really got: a clip rendered but never uploaded (S3 error) is not «already made»
+    delivered = {str(f["s3_key"]).rsplit("/", 1)[-1] for f in files if f.get("file_type") == "output"}
+    obj = _fast_s3().get_object(Bucket=_bucket(), Key=key)
     if int(obj.get("ContentLength") or 0) > 2_000_000:
         return []
     data = json.loads(obj["Body"].read().decode("utf-8"))
     out = []
     for s in data.get("segments") or []:
         if not s.get("file"):                           # a clip that failed to render was not delivered
+            continue
+        if delivered and str(s["file"]).rsplit("/", 1)[-1] not in delivered:
             continue
         try:
             a, b = float(s["start"]), float(s["end"])
@@ -209,15 +236,16 @@ def delivered_ranges(fam: List[Dict[str, Any]]) -> List[List[float]]:
         if str(j.get("status")) == "completed":
             try:
                 rngs += _segments_of(str(j["id"]))
-            except Exception as exc:  # noqa: BLE001 - one unreadable file must not block the rest
+            except Exception as exc:  # noqa: BLE001 - unknown history = could repeat clips: stop (fail closed)
                 logger.warning("[more] segments_unreadable job_id=%s: %s", j.get("id"), type(exc).__name__)
-        for r in _params(j).get("exclude_ranges") or []:         # what the earlier children already excluded
-            try:
-                a, b = float(r[0]), float(r[1])
-                if b > a:
-                    rngs.append((a, b))
-            except (TypeError, ValueError, IndexError):
-                continue
+                raise StorageBusy(str(j.get("id"))) from exc
+            for r in _params(j).get("exclude_ranges") or []:     # what the earlier finished children excluded
+                try:
+                    a, b = float(r[0]), float(r[1])
+                    if b > a:
+                        rngs.append((a, b))
+                except (TypeError, ValueError, IndexError):
+                    continue
     uniq = sorted(set(rngs))[:MAX_RANGES]
     return [[a, b] for a, b in uniq]
 
@@ -229,11 +257,17 @@ def child_params(parent: Dict[str, Any]) -> Dict[str, Any]:
 
 def _source(root: Dict[str, Any], params: Dict[str, Any]) -> Optional[str]:
     """Reuse the root's S3 source; a link job whose S3 copy is missing -> its source_fetch again. None = gone."""
-    from scripts.prod_s3_storage import object_exists
+    from scripts.prod_s3_storage import _bucket
     key = root.get("s3_input_key")
     try:
-        if key and object_exists(key):
-            return key
+        if key:
+            try:
+                _fast_s3().head_object(Bucket=_bucket(), Key=key)
+                return key
+            except Exception as exc:  # noqa: BLE001
+                code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+                if code not in ("404", "NoSuchKey", "NotFound"):
+                    raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("[more] source_check_failed job_id=%s: %s", root.get("id"), type(exc).__name__)
         return key                                   # S3 hiccup: the worker reports a real error if it is gone
@@ -301,7 +335,10 @@ def create_more(user: Dict[str, Any], job_id: str, trace_id: str, idempotency_ke
                     if old:
                         return _response(dict(old), replay=True)
                 fam = family(user_id, root_id)
-                ranges = delivered_ranges(fam)
+                try:
+                    ranges = delivered_ranges(fam)
+                except StorageBusy:
+                    raise _http("storage_busy", 503, trace_id)
                 if not ranges:
                     raise _http("no_history", 409, trace_id)
                 price = price_of(fam, root_id)
@@ -398,7 +435,7 @@ def preview(user: Dict[str, Any], job_id: str, trace_id: str) -> Dict[str, Any]:
 async def more_preview(job_id: str, user: dict = Depends(get_current_user), _rl: None = Depends(_read_limiter)):
     trace_id = new_trace_id()
     try:
-        return preview(user, job_id[:64], trace_id)
+        return await run_in_threadpool(preview, user, job_id[:64], trace_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -415,7 +452,8 @@ async def more_create(job_id: str, request: Request,
     trace_id = new_trace_id()
     key = api._validate_idempotency_key(idempotency_key_header, trace_id)
     try:
-        return create_more(user, job_id[:64], trace_id, idempotency_key=key, frontend="site")
+        # DB + S3 (selected_segments.json, source check) are blocking calls: never on the event loop
+        return await run_in_threadpool(create_more, user, job_id[:64], trace_id, idempotency_key=key, frontend="site")
     except HTTPException:
         raise
     except Exception as exc:
@@ -435,9 +473,10 @@ async def bot_more(request: Request):
     raw_key = str(body.get("key") or "")[:80]
     key = ("tg-more-" + "".join(ch for ch in raw_key if ch.isalnum() or ch in "-_")[:60]) if raw_key else None
     if body.get("preview"):
-        return preview(user, str(body.get("job_id") or "")[:64], trace_id)
+        return await run_in_threadpool(preview, user, str(body.get("job_id") or "")[:64], trace_id)
     try:
-        return create_more(user, str(body.get("job_id") or "")[:64], trace_id, idempotency_key=key, frontend="bot")
+        return await run_in_threadpool(create_more, user, str(body.get("job_id") or "")[:64], trace_id, idempotency_key=key,
+                                       frontend="bot")
     except HTTPException:
         raise
     except Exception as exc:

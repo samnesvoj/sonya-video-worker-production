@@ -1,5 +1,5 @@
 --- scripts/prod_generation_api.py	2026-12-01 04:48:28
-+++ scripts/prod_generation_api.py	2026-12-01 14:07:21
++++ scripts/prod_generation_api.py	2026-12-01 16:05:22
 @@ -415,6 +415,8 @@
  app.include_router(midroll_router)
  from scripts.codes_routes import router as codes_router  # 2026-11-22 activation codes: POST /api/codes/redeem (SONYA_CODES)
@@ -17,7 +17,15 @@
  
  
  class JobFailRequest(BaseModel):
-@@ -1102,6 +1105,11 @@
+@@ -600,6 +603,7 @@
+     worker_id: str
+     job_id: Optional[str] = None
+     modes: Optional[List[str]] = None
++    features: Optional[List[str]] = None     # 2026-12-01: "more_clips" = the worker honours exclude_ranges
+ 
+ 
+ # ── Health ——————————————————————————————————————————————————————————————————————
+@@ -1102,6 +1106,11 @@
      assert_job_owner(job, user_id)
  
      files = list_job_files(job_id)
@@ -29,7 +37,7 @@
      return _with_notice({**job, "files": files})
  
  
-@@ -1208,6 +1216,11 @@
+@@ -1208,6 +1217,11 @@
  ):
      user_id = str(user["id"])
      jobs = [_with_notice(j) for j in list_user_jobs(user_id, limit=limit, offset=offset, status=status_filter)]
@@ -41,10 +49,23 @@
      return {"jobs": jobs, "count": len(jobs)}
  
  
-@@ -1760,6 +1773,27 @@
+@@ -1626,7 +1640,9 @@
+     if body.job_id:
+         job = claim_specific_job(body.job_id, worker_id=body.worker_id)
+     else:
+-        job = claim_next_pending_job(worker_id=body.worker_id, modes=body.modes)
++        # «Ещё клипы» only to a release that honours exclude_ranges (an old one would repeat the delivered clips)
++        _skip = {} if "more_clips" in (body.features or []) else {"skip_more": True}
++        job = claim_next_pending_job(worker_id=body.worker_id, modes=body.modes, **_skip)
+ 
+     if not job:
+         return {"job": None}
+@@ -1758,6 +1774,27 @@
+             "[api] ephemeral_instance_cleanup_failed job_id=%s exc=%s",
+             job.get("id"), exc,
          )
- 
- 
++
++
 +def _store_words_key(job: Optional[Dict[str, Any]], key: Optional[str]) -> None:
 +    """«Ещё клипы» (2026-12-01): remember where the worker put this job's recognised speech -- only a key inside the
 +    owner's own job folders (the worker builds users/<uid>/jobs/<job>/<mode>/debug/asr_words.json)."""
@@ -64,12 +85,10 @@
 +            conn.close()
 +    except Exception as exc:  # noqa: BLE001 - a missing words key only means «more» runs ASR again
 +        logger.warning("[api] words_key_store_failed job_id=%s: %s", job.get("id"), type(exc).__name__)
-+
-+
+ 
+ 
  @app.post("/api/worker/jobs/{job_id}/complete")
- async def worker_complete_job(
-     job_id: str,
-@@ -1776,6 +1810,7 @@
+@@ -1776,6 +1813,7 @@
          enrichment_keys=body.enrichment_keys,
      )
      job = get_job(job_id)
