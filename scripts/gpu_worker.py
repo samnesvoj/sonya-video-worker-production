@@ -101,11 +101,13 @@ from scripts.mode_policy import DISABLED_CODE, ModeDisabledError, assert_mode_al
 from scripts.mode_registry import get_runner
 from scripts.model_downloader import download_models_for_mode
 from scripts.prod_s3_storage import (
+    build_debug_key,
     build_output_key,
     download_file,
     upload_file,
 )
 from scripts.security import new_trace_id
+from scripts.shared import input_guard
 
 POLL_INTERVAL  = int(os.environ.get("WORKER_POLL_INTERVAL", "10"))
 STALE_INTERVAL = int(os.environ.get("WORKER_STALE_REQUEUE_INTERVAL", "300"))
@@ -319,6 +321,11 @@ def _worker_id() -> str:
 
 # ── API-mode backend client ────────────────────────────────────────────────────
 
+# Capabilities sent on every claim (API: scripts/prod_generation_api.py worker_claim). "more_clips" = exclude_ranges +
+# asr_words_s3_key are honoured (scripts/shared/more_clips.py, asr_cache.py), since 2026-12-01.
+WORKER_FEATURES = ("more_clips",)
+
+
 class _BackendAPIClient:
     """
     HTTP client for SONYA worker endpoints.
@@ -413,6 +420,9 @@ class _BackendAPIClient:
             body["job_id"] = job_id
         if modes:
             body["modes"] = modes
+        # what this release can do: the API gives «Ещё клипы» jobs (params.exclude_ranges) only to workers that say
+        # so -- a server that came up on an older release (release pointer unreadable) would repeat the clips
+        body["features"] = list(WORKER_FEATURES)
         data = self._post("/api/worker/claim", body)
         return data.get("job")
 
@@ -437,16 +447,17 @@ class _BackendAPIClient:
         clip_count: int,
         processing_ms: int,
         enrichment_keys: Optional[List[str]] = None,
+        word_timestamps_s3_key: Optional[str] = None,
     ) -> None:
-        self._post_durable(
-            f"/api/worker/jobs/{job_id}/complete",
-            {
-                "s3_output_key": s3_output_key,
-                "clip_count": clip_count,
-                "processing_ms": processing_ms,
-                "enrichment_keys": enrichment_keys or [],
-            },
-        )
+        body = {
+            "s3_output_key": s3_output_key,
+            "clip_count": clip_count,
+            "processing_ms": processing_ms,
+            "enrichment_keys": enrichment_keys or [],
+        }
+        if word_timestamps_s3_key:      # «Ещё клипы» reuse this job's ASR (an older API ignores the field)
+            body["word_timestamps_s3_key"] = word_timestamps_s3_key
+        self._post_durable(f"/api/worker/jobs/{job_id}/complete", body)
 
     def fail_job(
         self,
@@ -555,10 +566,12 @@ def _do_complete_job(
     clip_count: int,
     processing_ms: int,
     enrichment_keys: Optional[List[str]],
+    word_timestamps_s3_key: Optional[str] = None,
 ) -> None:
     if _WORKER_MODE == "api":
         _get_api_client().complete_job(
-            job_id, s3_output_key, clip_count, processing_ms, enrichment_keys
+            job_id, s3_output_key, clip_count, processing_ms, enrichment_keys,
+            word_timestamps_s3_key=word_timestamps_s3_key,
         )
     else:
         _db_complete(
@@ -869,7 +882,8 @@ def process_job(job: dict, worker_id: str) -> None:
     job_id  = job["id"]
     mode    = job["mode"]
     user_id = job["user_id"]
-    params  = job.get("params") or {}
+    # security 2026-11-28 (12a, second line): local-path dev hooks never come from a job (SONYA_DEV_PARAMS=1 keeps them)
+    params, _ = input_guard.sanitize_params(job.get("params") or {}, job_id=job_id)
     s3_input = job["s3_input_key"]
     trace_id = new_trace_id()
 
@@ -905,6 +919,8 @@ def process_job(job: dict, worker_id: str) -> None:
         llm_usage.begin(job_id, mode, tmp_dir)
     except Exception:  # noqa: BLE001
         pass
+    from scripts.shared import asr_cache     # «Ещё клипы»: this job's ASR is kept / a parent's ASR is reused
+    asr_cache.begin(job_id, user_id, mode, tmp_dir)
     if not _FIRST_JOB["claimed"]:
         _FIRST_JOB["claimed"] = True
         _timeline("first_job_claimed", mode=mode)
@@ -994,6 +1010,19 @@ def process_job(job: dict, worker_id: str) -> None:
             _fail(job_id, "INPUT_DOWNLOAD_FAILED", str(exc), retry=True)
             return
 
+        # ── 1b. Is it a plain video? (no hls/concat/image/text demuxers, at least one video stream) ──
+        if mode != "sonya_gen":
+            try:
+                _media = input_guard.check_media(str(input_path))
+                if _media:
+                    logger.info("[worker] input media job_id=%s format=%s video_streams=%s",
+                                job_id, _media.get("format"), _media.get("video_streams"))
+            except input_guard.MediaRejected as exc:
+                logger.error("[security] input_rejected job_id=%s reason=%s detail=%s",
+                             job_id, exc.reason, exc.detail[:120])
+                _fail(job_id, exc.code, exc.message, retry=False)
+                return
+
         # ── 2. Ensure models ──────────────────────────────────────────────────
         _update_status(job_id, JOB_STATUS_MODEL_DOWNLOADING)
         try:
@@ -1006,6 +1035,12 @@ def process_job(job: dict, worker_id: str) -> None:
             logger.warning(
                 "[worker] model_download warning job_id=%s: %s — continuing", job_id, exc
             )
+
+        # ── 2b. «Ещё клипы»: the parent's recognised speech instead of a new ASR (server key, owner's folder only) ─
+        if params.get("asr_words_s3_key") and mode != "sonya_gen":
+            _words_path = asr_cache.load_for_job(params, download_file)
+            if _words_path:
+                params = dict(params, word_timestamps_path=_words_path)
 
         # ── 3. Run mode ───────────────────────────────────────────────────────
         _update_status(job_id, JOB_STATUS_MODE_RUNNING)
@@ -1096,6 +1131,11 @@ def process_job(job: dict, worker_id: str) -> None:
                     )
         except Exception as exc:
             from scripts.shared.source_normalize import NormalizeError
+            from scripts.shared.more_clips import NoNewMoments
+            if isinstance(exc, NoNewMoments):        # «Ещё клипы»: every good moment was already delivered
+                logger.warning("[worker] no_new_moments job_id=%s: %s", job_id, exc)
+                _fail(job_id, exc.code, exc.message, retry=False)
+                return
             if isinstance(exc, NormalizeError):       # speedfix: a clear message, not hours of CPU libx264
                 logger.error("[worker] normalize_failed job_id=%s: %s", job_id, exc)
                 _fail(job_id, exc.code, exc.message, retry=False)
@@ -1224,12 +1264,17 @@ def process_job(job: dict, worker_id: str) -> None:
         if err:      # the clips are fine; only the record copy of the source is missing
             logger.warning("[worker] job_id=%s background S3 copy of the source failed: %s", job_id, err)
         processing_ms = int((time.monotonic() - t_start) * 1000)
+        try:
+            _words_key = asr_cache.finish(upload_file, build_debug_key)
+        except Exception:  # noqa: BLE001 - never lose a finished job over the ASR copy
+            _words_key = None
         _do_complete_job(
             job_id=job_id,
             s3_output_key=s3_output_key,
             clip_count=clip_count,
             processing_ms=processing_ms,
             enrichment_keys=enrichment_keys,
+            word_timestamps_s3_key=_words_key,
         )
         logger.info(
             "[worker] job_done job_id=%s clips=%d ms=%d backend=%s trace=%s",
@@ -1249,6 +1294,7 @@ def process_job(job: dict, worker_id: str) -> None:
         except Exception:  # noqa: BLE001
             pass
         _ACTIVE_JOB["id"] = None
+        asr_cache.reset()
         _job_tmp_exit()
         shutil.rmtree(tmp_dir, ignore_errors=True)
         logger.debug("[worker] cleaned up tmp_dir=%s", tmp_dir)

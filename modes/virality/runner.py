@@ -124,7 +124,12 @@ def _select_and_compose(
 
     # Desktop: whole stories / question + answer, 20–90 s (cut-local-rank-v3)
     from scripts.shared.cut_selection import StoryConfig, select_story_clips
+    from scripts.shared import more_clips
     story = dict(params.get("story") or {})
+    more = more_clips.is_more(params)
+    if more:              # «Ещё клипы»: moments already delivered (this video's earlier jobs) are not repeated
+        story["exclude"] = [list(r) for r in more_clips.exclude_ranges(params)]
+        story["fresh_only"] = True
     if story.get("strategy") in ("viral", "hooks", "story"):
         # loudness per second (one ffmpeg pass, cached in the project): emotional peaks for ranking
         try:
@@ -148,7 +153,12 @@ def _select_and_compose(
     from scripts.shared.profiling import stage
     with stage("select"):
         top, selection = select_story_clips(words, max_clips, StoryConfig(**story))
+    if more:
+        selection["more"] = more_clips.report(params, candidates=int(selection.get("candidates") or 0),
+                                              dropped=None, picked=len(top))
     if not top:
+        if more:
+            raise more_clips.NoNewMoments(f"{len(words)} words, {len(story.get('exclude') or [])} clips excluded")
         raise RuntimeError("NO_CLIPS: no complete story / question+answer found in the speech "
                            f"({len(words)} words)")
 
@@ -166,8 +176,15 @@ def _story_super(input_video_path: str, enrichment: Dict[str, Any], params: Dict
     jump-cut story with the hook line as a teaser in front and a hook title on top; no Gemini = the local picks."""
     from scripts.shared import story_mode as sm
     cfg = sm.StoryModeConfig(fps=_source_fps(input_video_path))
+    from scripts.shared import more_clips
+    excl = more_clips.exclude_ranges(params) if more_clips.is_more(params) else []
     segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"),
-                                        use_llm=bool(story.get("editor")))
+                                        use_llm=bool(story.get("editor")), exclude=excl)
+    if excl:
+        selection["more"] = more_clips.report(params, candidates=int(selection.get("stories_valid") or 0),
+                                              dropped=int(selection.get("more_dropped") or 0), picked=len(segs))
+        if not segs:
+            raise more_clips.NoNewMoments(f"{len(words)} words, {len(excl)} clips excluded")
     if not segs:
         raise RuntimeError("NO_CLIPS: no complete story found in the speech "
                            f"({len(words)} words, {selection.get('selection_status')})")

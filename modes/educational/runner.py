@@ -235,7 +235,9 @@ def select_segments(input_video_path: str, words: List[Dict], params: Dict[str, 
     try:
         from modes.educational import selection as sl
         edu = params.get("edu") if isinstance(params.get("edu"), dict) else {}
-        cfg = sl.EduConfig(max_clips=max_clips, editor=_llm_on(params),
+        from scripts.shared import more_clips
+        excl = more_clips.exclude_ranges(params) if more_clips.is_more(params) else []
+        cfg = sl.EduConfig(max_clips=max_clips, editor=_llm_on(params), exclude=excl or None, fresh_only=bool(excl),
                            **{k: v for k, v in edu.items() if k in ("min_duration", "max_duration", "skip_intro_sec")})
         editor_fn = None
         if cfg.editor:
@@ -255,6 +257,12 @@ def select_segments(input_video_path: str, words: List[Dict], params: Dict[str, 
         logger.warning("[educational] edu-select-v4 failed: %s", exc)
         warnings.append(f"educational_selection_failed: {type(exc).__name__}: {str(exc)[:160]}")
         trace["selection_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+    from scripts.shared import more_clips as _more
+    if _more.is_more(params):
+        trace["more"] = _more.report(params, candidates=int((trace.get("selection") or {}).get("candidates") or 0),
+                                     dropped=(trace.get("selection") or {}).get("more_dropped"), picked=len(segments))
+        if not segments:        # «Ещё клипы»: never the first-minute fallback (it is what the user already has)
+            raise _more.NoNewMoments(f"{len(words)} words")
     if not segments:
         warnings.append("educational_engine_unavailable: no complete explanation found — fallback first minute / "
                         "layout cuts")

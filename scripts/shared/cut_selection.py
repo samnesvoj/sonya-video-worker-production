@@ -228,6 +228,8 @@ class StoryConfig:
     skip_intro_sec: float = 90.0      # YouTube interviews open with a teaser montage of later moments …
     skip_intro_min_source: float = 600.0   # … only long sources have one
     exclude: Optional[List[List[float]]] = None   # [start, end] already delivered: pick NEW moments
+    # «Ещё клипы» (scripts/shared/more_clips.py): only good NEW moments, no weak padding up to the 8-clip floor
+    fresh_only: bool = False
     # "qa" format (owner liked it): the clip OPENS with the interviewer's question and
     # the rest is the answer — no further questions inside, ends at a closure
     qa_only: bool = False
@@ -276,6 +278,7 @@ def build_story_candidates(words: Sequence[Word], cfg: StoryConfig) -> List[Dict
     sents = true_sentences(words)
     long_source = bool(words) and words[-1].end >= cfg.skip_intro_min_source
     excl = [(float(a), float(b)) for a, b in (cfg.exclude or [])]
+    from . import more_clips as _more
     # a real question: ends with "?" and has some substance ("Да?" / "Карамзин?" are not)
     is_q = [bool(_Q_END.search(words[e].text.strip())) and e - b + 1 >= cfg.min_question_words for b, e in sents]
     lens = [words[e].end - words[b].start for b, e in sents]
@@ -294,8 +297,8 @@ def build_story_candidates(words: Sequence[Word], cfg: StoryConfig) -> List[Dict
             end_txt = words[e].text.strip()
             if dur + 1e-6 < cfg.min_duration or not _STATEMENT_END.search(end_txt) or _TRAILING.search(end_txt):
                 continue                               # never end on a question or a cut-off word
-            if any(words[s0].start < b and words[e].end > a for a, b in excl):
-                continue
+            if excl and _more.excluded(words[s0].start, words[e].end, excl):
+                continue                               # > 30 % inside a clip the user already got
             cid = candidate_id(words, s0, e)
             nxt_gap = (words[e + 1].start - words[e].end) if e + 1 < len(words) else 99.0
             prev_gap = (words[s0].start - words[s0 - 1].end) if s0 > 0 else 99.0
@@ -541,6 +544,9 @@ def select_story_clips(raw_words: Sequence[Dict[str, Any]], max_clips: int,
                      (1.2, keep, lambda v: not v["self_contained"] and v["score"] >= 60),
                      (1.0, keep, lambda v: v["self_contained"] and v["score"] >= relaxed),
                      (0.8, keep, lambda v: not v["self_contained"] and v["score"] >= relaxed + 10))
+            if cfg.fresh_only:      # «Ещё клипы»: good new moments only (editor 50+/60+), the weak scale is skipped
+                tiers = tuple((t, max_clips, ok) for t, _cap, ok in tiers[:4])
+                keep = 0
             for tier, cap, ok in tiers:
                 for v in verdicts:
                     if len(picked) >= cap:
@@ -581,7 +587,7 @@ def select_story_clips(raw_words: Sequence[Dict[str, Any]], max_clips: int,
             meta["min_clips_fill"] = {"editor_tiers": n_editor, "after_fill": len(picked), "target": keep}
             chosen = picked
             meta["selection_method"] = "editor"
-    if len(chosen) < max_clips and cfg.min_duration > SHORT_FILL_MIN_SEC:
+    if len(chosen) < max_clips and cfg.min_duration > SHORT_FILL_MIN_SEC and not cfg.fresh_only:
         # «всегда минимум 8» on a short source: whole stories 15–20 s in the gaps (same rules: true sentence
         # start/end, no promo, advertiser conditions), after the longer ones, never overlapping
         short_cfg = replace(cfg, min_duration=SHORT_FILL_MIN_SEC, max_duration=cfg.min_duration)

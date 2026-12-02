@@ -1,0 +1,11 @@
+--- tests/test_worker_endpoints.py	2026-12-01 09:29:52
++++ tests/test_worker_endpoints.py	2026-12-01 16:05:42
+@@ -28,7 +28,7 @@
+ def test_worker_claim_works_with_correct_secret(client, monkeypatch):
+     monkeypatch.setattr(
+         "scripts.prod_generation_api.claim_next_pending_job",
+-        lambda worker_id, modes=None: {"id": "job-1", "mode": "virality", "user_id": "u1"},
++        lambda worker_id, modes=None, **kw: {"id": "job-1", "mode": "virality", "user_id": "u1"},
+     )
+     resp = client.post("/api/worker/claim", json={"worker_id": "w1"}, headers=AUTH_HEADER)
+     assert resp.status_code == 200

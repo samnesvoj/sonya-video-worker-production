@@ -1,0 +1,79 @@
+--- scripts/tg_deliver.py	2026-11-19 00:14:27
++++ scripts/tg_deliver.py	2026-12-01 14:07:21
+@@ -58,8 +58,29 @@
+     return requests.post("%s/bot%s/%s" % (API, tok, method), timeout=kw.pop("timeout", 30), **kw)
+ 
+ 
+-def _send_clip(chat_id: int, url: str, size: int, caption: str, link_url: str) -> bool:
++def _more_markup(job: dict) -> str | None:
++    """«Ещё клипы» (2026-12-01): the inline button under the LAST clip of a finished cut (callback more:<job_id>,
++    handled by @sonya_group_ai bot/handlers/more.py). Bot-run jobs get it in the bot's own final message instead.
++    Any failure -> no button (the clips themselves always go)."""
+     try:
++        import json as _json
++        from scripts import more_clips_routes as mc
++        if not mc.enabled() or mc.unavailable_reason(job) is not None:
++            return None
++        p = mc._params(job)
++        if p.get("frontend") == "telegram_bot" and not p.get("more_index"):
++            return None
++        root = mc.root_of(job)
++        price = mc.price_of(mc.family(str(job["user_id"]), root), root)
++        label = "Ещё клипы · бесплатно" if price["free"] else "Ещё клипы · 1 обработка"
++        return _json.dumps({"inline_keyboard": [[{"text": label, "callback_data": "more:%s" % job["id"]}]]})
++    except Exception as exc:  # noqa: BLE001
++        log.warning("more button skipped job=%s type=%s", str(job.get("id"))[:8], type(exc).__name__)
++        return None
++
++
++def _send_clip(chat_id: int, url: str, size: int, caption: str, link_url: str, markup: str | None = None) -> bool:
++    try:
+         if size and size <= MAX_VIDEO:
+             with tempfile.NamedTemporaryFile(suffix=".mp4") as tf:
+                 with requests.get(url, stream=True, timeout=60) as r:
+@@ -95,8 +116,9 @@
+                     if th:
+                         files["thumbnail"] = ("thumb.jpg", th, "image/jpeg")
+                     try:
++                        extra = {"reply_markup": markup} if markup else {}
+                         resp = _tg("sendVideo", timeout=300, data={"chat_id": chat_id, "caption": caption,
+-                                   "supports_streaming": "true", **meta}, files=files)
++                                   "supports_streaming": "true", **meta, **extra}, files=files)
+                     finally:
+                         if th:
+                             th.close()
+@@ -105,8 +127,10 @@
+                         except OSError:
+                             pass
+         else:
+-            resp = _tg("sendMessage", json={"chat_id": chat_id,
+-                       "text": caption + "\nФайл большой — скачать (ссылка 7 дней): " + link_url})
++            body = {"chat_id": chat_id, "text": caption + "\nФайл большой — скачать (ссылка 7 дней): " + link_url}
++            if markup:
++                body["reply_markup"] = markup
++            resp = _tg("sendMessage", json=body)
+         if not resp.ok:
+             log.warning("send failed chat=%s status=%s", chat_id, resp.status_code)
+         return resp.ok
+@@ -123,7 +147,7 @@
+     conn = _get_conn()
+     try:
+         with conn.cursor() as cur:
+-            q = ("SELECT j.id, j.mode, u.telegram_chat_id FROM generation_jobs j JOIN users u ON u.id::text=j.user_id::text "
++            q = ("SELECT j.id, j.mode, j.user_id, j.status, j.params, j.s3_input_key, u.telegram_chat_id FROM generation_jobs j JOIN users u ON u.id::text=j.user_id::text "
+                  "WHERE j.status::text='completed' AND j.mode::text = ANY(%s) AND u.telegram_linked AND u.telegram_chat_id IS NOT NULL "
+                  "AND j.completed_at >= %s ")
+             args = [list(VIDEO_MODES), since]
+@@ -147,7 +171,11 @@
+                     except Exception as exc:
+                         log.warning("presign error job=%s type=%s", j["id"][:8], type(exc).__name__); continue
+                     cap = "SONYA · %s · клип %d из %d" % (MODE_RU.get(j["mode"], j["mode"]), n, len(files))
+-                    ok = _send_clip(int(j["telegram_chat_id"]), url, int(f.get("size_bytes") or 0), cap, link)
++                    mi = (j.get("params") or {}).get("more_index") if isinstance(j.get("params"), dict) else None
++                    if mi:
++                        cap = "SONYA · Ещё клипы #%s · клип %d из %d" % (mi, n, len(files))
++                    markup = _more_markup(j) if n == len(files) else None
++                    ok = _send_clip(int(j["telegram_chat_id"]), url, int(f.get("size_bytes") or 0), cap, link, markup)
+                     st.execute("INSERT INTO sent(job_id,s3_key,status,attempts,ts) VALUES(?,?,?,1,?) ON CONFLICT(job_id,s3_key) "
+                                "DO UPDATE SET status=excluded.status, attempts=attempts+1, ts=excluded.ts",
+                                (j["id"], f["s3_key"], "ok" if ok else "fail", datetime.now(timezone.utc).isoformat()))

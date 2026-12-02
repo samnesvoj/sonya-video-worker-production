@@ -252,6 +252,10 @@ def analyze(
     from scripts.shared.cut_profile import default_max_clips
     want = default_max_clips(params)               # 10 by default (CEO 2026-11-16)
     pool_n = int(params.get("pool_clips", max(want, 12)))
+    from scripts.shared import more_clips as _more
+    _excl = _more.exclude_ranges(params)
+    if _excl:                    # «Ещё клипы» / catch-up: the delivered moments drop out later, ask for more candidates
+        pool_n += min(len(_excl), 40)
     # owner 2026-11-19 (0c9c1be0 clip 3 ended on a sponsor read): ad / sponsor inserts are found first and never
     # become (part of) a clip — scripts/shared/stream_ads; Gemini only checks the local candidates
     ads: List[Tuple[float, float]] = []
@@ -796,16 +800,10 @@ def _unify_layouts(video: str, names: List[str], top: List[Dict[str, Any]], done
 
 def _exclude_ranges(params: Dict[str, Any]) -> List[Tuple[float, float]]:
     """params["exclude_ranges"] = [[start, end], ...] seconds of the source (a free catch-up job for a user whose
-    earlier job delivered only some clips, 2026-11-19): moments overlapping them are skipped."""
-    out = []
-    for r in params.get("exclude_ranges") or []:
-        try:
-            a, b = float(r[0]), float(r[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        if b > a:
-            out.append((a, b))
-    return out
+    earlier job delivered only some clips, 2026-11-19; «Ещё клипы» 2026-12-01): moments overlapping them by more
+    than 30 % are skipped (scripts/shared/more_clips.py)."""
+    from scripts.shared.more_clips import exclude_ranges
+    return exclude_ranges(params)
 
 
 def run(
@@ -823,9 +821,14 @@ def run(
     from scripts.shared.cut_profile import default_max_clips
     max_clips = default_max_clips(params)
     skip = _exclude_ranges(params)                    # catch-up job: moments the user already got are not repeated
+    from scripts.shared import more_clips as _more
     if skip:
-        segments = [s for s in segments if not any(float(s["start_sec"]) < b and float(s["start_sec"]) + float(s["duration_sec"]) > a
-                                                   for a, b in skip)]
+        n_all = len(segments)
+        segments, dropped = _more.filter_new(segments, skip)
+        result["selection"]["more"] = _more.report(params, candidates=n_all, dropped=dropped,
+                                                   picked=min(len(segments), max_clips))
+        if not segments and _more.is_more(params) and params.get("parent_job_id"):
+            raise _more.NoNewMoments(f"{n_all} moments, all already delivered")
     top = segments[:max_clips]                        # already in the editor's / local rank order
     out_dir = Path(output_dir)
     names = [str(out_dir / f"stream_clip_{i + 1:02d}.mp4") for i in range(len(top))]

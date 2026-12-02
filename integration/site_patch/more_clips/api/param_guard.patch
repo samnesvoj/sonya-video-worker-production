@@ -1,0 +1,12 @@
+--- scripts/param_guard.py	2026-12-01 04:29:29
++++ scripts/param_guard.py	2026-12-01 14:07:21
+@@ -26,6 +26,9 @@
+     "quota_refunded",        # billing mark written by the API on refund
+     "streamer_phase", "streamer_batch_id", "streamer_segment", "streamer_crop_hints",   # streamer_routes only
+     "work_dir", "edu_ledger_path", "word_timestamps_path", "chat_path", "sonya_ad_asset",  # worker-local paths
++    # «Ещё клипы» 2026-12-01 (scripts/more_clips_routes.py): only POST /api/generation/jobs/{id}/more sets these
++    "parent_job_id", "more_root_job_id", "more_index", "exclude_ranges", "asr_words_s3_key", "more_billing",
++    "more_frontend",
+ })
+ 
+ 
