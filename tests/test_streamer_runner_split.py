@@ -31,6 +31,7 @@ WORDS = _words()
 @pytest.fixture
 def patched(monkeypatch, tmp_path):
     monkeypatch.setenv("SONYA_SUBTITLES_ALLOW_OFF", "1")   # these split tests run without subtitles
+    monkeypatch.setenv("STREAMER_WEAK_GATE", "off")         # layout tests: the synthetic moments are weak filler
     calls = {"enrich": 0, "render": [], "analysis": 0}
 
     def enrich(**kw):

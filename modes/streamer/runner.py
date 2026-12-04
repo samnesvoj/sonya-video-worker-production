@@ -172,6 +172,48 @@ def select_engine(params: Dict[str, Any]) -> str:
 
 DEFAULT_ENGINE = "viral"
 
+# 2026-12-04 (first paying buyer 086bd757 got the stream's «мы запустились?» intro, fallback score −2.65): the last
+# fallback tiers (relaxed phrase rules −2, energy peaks −3 with speech present) below this score are not delivered —
+# fewer clips with an honest reason instead of filler; none left → the job fails WEAK_MOMENTS (quota refunded by
+# the DB trigger 025). Energy clips of a stream WITHOUT speech (pure gameplay) are kept: there is nothing better.
+WEAK_SCORE = float(os.environ.get("STREAMER_WEAK_SCORE", "-1.5"))
+WEAK_CODE = "WEAK_MOMENTS"
+WEAK_MESSAGE = ("В видео мало речи и событий — сильных моментов для клипов не нашлось. "
+                "Обработка не списана, попробуйте видео подлиннее или с игрой/разговором.")
+WEAK_NOTICE = "В видео мало речи и событий — клипов меньше обычного"
+
+
+class WeakMoments(RuntimeError):
+    """Only weak fallback moments in the video (gpu_worker → fail WEAK_MOMENTS, no retry, quota back)."""
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(f"{WEAK_CODE}: {detail}" if detail else WEAK_CODE)
+        self.code = WEAK_CODE
+        self.message = WEAK_MESSAGE
+
+
+def is_weak(seg: Dict[str, Any], threshold: Optional[float] = None) -> bool:
+    """A last-tier fallback moment below the bar (see WEAK_SCORE)."""
+    thr = WEAK_SCORE if threshold is None else threshold
+    if int(seg.get("tier") or 0) < 2:
+        return False
+    if "(no speech)" in str(seg.get("selection_reason") or ""):
+        return False
+    return float(seg.get("score") or 0.0) < thr
+
+
+def _drop_weak(segments: List[Dict[str, Any]], selection: Dict[str, Any], warnings: List[str]) -> List[Dict[str, Any]]:
+    if not _flag("STREAMER_WEAK_GATE", "true"):
+        return segments
+    keep = [s for s in segments if not is_weak(s)]
+    weak = [s for s in segments if is_weak(s)]
+    if weak:
+        selection["weak_dropped"] = [{"start": round(s["start_sec"], 2), "score": round(s["score"], 3),
+                                      "reason": s.get("selection_reason")} for s in weak]
+        selection["notice"] = WEAK_NOTICE
+        warnings.append(f"weak_moments_dropped: {len(weak)} below {WEAK_SCORE} (kept {len(keep)})")
+    return keep
+
 
 def analyze(
     input_video_path: str,
@@ -315,6 +357,7 @@ def analyze(
                          "loud": [round(float(x), 2) for x in (sig.get("loud") or [])[int(st):int(st + du) + 2]],
                          "words": [{"word": w.get("word", w.get("text", "")), "start": w["start"], "end": w["end"]}
                                    for w in clip_words]})
+    segments = _drop_weak(segments, selection, warnings)
     if words and (not types or "comment" in types) and _flag("STREAMER_COMMENT", "true") \
             and params.get("comment_moments", True):
         try:
@@ -324,6 +367,8 @@ def analyze(
         except Exception as exc:                      # the regular clips are never lost over the comment pass
             warnings.append(f"comment_moments_failed: {type(exc).__name__}: {str(exc)[:200]}")
             logger.exception("[streamer] comment moments failed")
+    if not segments and selection.get("weak_dropped"):
+        raise WeakMoments(f"{len(selection['weak_dropped'])} weak fallback moments, no strong one")
     crop_hints = {"version": STREAMER_VERSION, "crop": crop, "width": info["width"], "height": info["height"],
                   "fps": info.get("fps", 30.0), "has_audio": info.get("has_audio", True),
                   "survey": _layout_survey(input_video_path, info["duration"], work, warnings)}
@@ -498,16 +543,25 @@ def compose_one(
             lay["webcam"] = {"rect": [int(v) for v in job_cam], "by": "job", "ok": True, "cover": None}
         segment["layout_webcam"] = lay.get("webcam")
         segment["layout_chat"] = lay.get("chat")
-        track = sl.stream_game_track(clip_an, lay, dur, width=W, height=H,
-                                     survey_rects=(hints.get("survey") or {}).get("rects") or [])
+        th = sl.talking_head(clip_an, lay.get("webcam"), W, H) if _flag("STREAMER_SCENE", "true") else None
+        if th:
+            # 2026-12-04 (buyer 086bd757): no game in the frame — the whole frame is the camera. The game layouts
+            # would blow a face crop up and blur «the webcam» (= the face) over: one 9:16 window on the face instead
+            segment.update(scene="talking_head", scene_detail=th)
+        else:
+            segment["scene"] = "game"
+            track = sl.stream_game_track(clip_an, lay, dur, width=W, height=H,
+                                         survey_rects=(hints.get("survey") or {}).get("rects") or [])
     if track is None:
-        track = crop_track_v2(clip_an, dur, width=W, height=H)
+        track = crop_track_v2(clip_an, dur, width=W, height=H, fill=segment.get("scene") == "talking_head")
         track.setdefault("layout", "person")
     track.setdefault("webcam_source", None)
     from scripts.shared.crop.stream_templates import apply_template
     if not filler:
         track = apply_template(track, crop.get("layout_template"), nick=crop.get("streamer_name"))
     segment["layout_template"] = track.get("template")
+    if track.get("layout") == "game":
+        _blur_guard(input_video_path, track, clip_an, start, dur, W, H, segment)
     if clip_an is None:
         track["fallback_reason"] = err.split(":", 1)[0] if err else "analysis_failed"
     zones = text_zones(clip_an, track) if track.get("layout") != "game" else []
@@ -603,6 +657,38 @@ def compose_one(
     for ov in overlays:
         Path(ov["path"]).unlink(missing_ok=True)
     return output_path
+
+
+class BlurryLayout(RuntimeError):
+    """The chosen game layout would come out blurred: compose_one's caller renders the next layout."""
+
+
+def _blur_guard(video: str, track: Dict[str, Any], clip_an, start: float, dur: float, W: int, H: int,
+                segment: Dict[str, Any]) -> None:
+    """2026-12-04 (buyer 086bd757: a huge blurred face): a game layout is refused BEFORE rendering when
+    (1) the blurred-over webcam / chat boxes cover > MAX_MASK_SHARE of the game on screen, or
+    (2) its stills are much less sharp (Laplacian variance) than the plain 9:16 face crop of the same frames.
+    Raises BlurryLayout → run() tries template 1, then the plain crop."""
+    from scripts.shared.crop import stream_templates as st
+    share = st.visible_mask_share(track)
+    segment["mask_share"] = share
+    if share > st.MAX_MASK_SHARE:
+        raise BlurryLayout(f"BLURRY_LAYOUT: {share:.0%} of the game on screen is blurred over "
+                           f"(template {track.get('template')})")
+    if not _flag("STREAMER_SHARP_CHECK", "true") or (track.get("tpl") or {}).get("kind") not in st.SHARP_KINDS:
+        return
+    from scripts.shared.crop.smart_crop_adapter import crop_track_v2, ffmpeg_bin
+    try:
+        base = crop_track_v2(clip_an, dur, width=W, height=H, fill=True)
+        sh = st.sharpness_ratio(video, [start + dur * f for f in (0.25, 0.5, 0.75)], track, base, ffmpeg=ffmpeg_bin())
+    except Exception as exc:                          # the check never loses a clip by itself
+        logger.warning("[streamer] sharpness check failed: %s", exc)
+        segment["sharpness"] = {"error": str(exc)[:160]}
+        return
+    segment["sharpness"] = sh
+    if sh and sh["ratio"] < st.SHARP_MIN_RATIO:
+        raise BlurryLayout(f"BLURRY_LAYOUT: sharpness {sh['ratio']:.2f} of the plain crop "
+                           f"(template {track.get('template')})")
 
 
 def _comment_overlays(segment: Dict[str, Any], com: Dict[str, Any], pieces, out_dur: float,
@@ -740,7 +826,9 @@ def _unify_layouts(video: str, names: List[str], top: List[Dict[str, Any]], done
     template 1) are rendered again with the webcam position the other clips agree on; when that still does not
     give one look, ALL clips are rendered again in the next common layout: chosen template → template 1 (game +
     webcam) → plain crop. A clip that cannot be rendered in the final common layout is dropped. In place."""
-    ok = [i for i, p in enumerate(done) if p]
+    # 2026-12-04: a clip with no game in the frame (talking head) keeps its own look — forcing the game layout onto it
+    # is what produced the blurred face (086bd757); only the game clips are made uniform
+    ok = [i for i, p in enumerate(done) if p and top[i].get("scene") != "talking_head"]
     if len({_layout_sig(top[i]) for i in ok}) <= 1:
         return
     from collections import Counter

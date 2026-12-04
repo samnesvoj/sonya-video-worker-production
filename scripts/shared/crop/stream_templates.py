@@ -201,3 +201,77 @@ def template_graph(track: Dict[str, Any]) -> str:
     else:
         parts.append(f"[b1][cm]overlay={cx}:{cy}")
     return ";".join(parts)
+
+
+# ── blur guards (buyer 086bd757, 2026-12-04: a huge blurred face in template 4) ──────────────────────────────
+MAX_MASK_SHARE = 0.25          # blurred-over boxes may cover at most this share of the game that is on screen
+SHARP_MIN_RATIO = 0.35         # layout still vs the plain 9:16 face crop of the same frame (Laplacian variance)
+SHARP_MIN_BASE = 15.0          # flatter (dark / empty) frames give no verdict: the ratio of two tiny numbers is noise
+SHARP_KINDS = ("bubble", "corner")   # full-screen templates: the whole frame is picture. 1/3/5 have an intended
+                                     # blurred backdrop behind the webcam (the ratio would flag it) → mask/upscale guards
+
+
+def visible_mask_share(track: Optional[Dict[str, Any]]) -> float:
+    """Share of the on-screen game area that is blurred over (webcam / chat boxes on the game). Templates 2 and 4
+    show only the centre strip of the game (cover crop 9:16): a «webcam» box in the middle of the frame then
+    becomes most of the picture."""
+    if not track or track.get("layout") != "game" or not track.get("game"):
+        return 0.0
+    gx, gy, gw, gh = (float(v) for v in track["game"])
+    vx, vy, vw, vh = 0.0, 0.0, gw, gh
+    if (track.get("tpl") or {}).get("kind") in ("bubble", "corner"):
+        if gw / gh > OUT_W / float(OUT_H):
+            vw = gh * OUT_W / float(OUT_H)
+            vx = (gw - vw) / 2
+        else:
+            vh = gw * OUT_H / float(OUT_W)
+            vy = (gh - vh) / 2
+    area = 0.0
+    for mx, my, mw, mh in track.get("game_masks") or []:
+        w = min(vx + vw, mx + mw) - max(vx, mx)
+        h = min(vy + vh, my + mh) - max(vy, my)
+        if w > 0 and h > 0:
+            area += w * h
+    return round(min(1.0, area / (vw * vh)), 3) if vw > 0 and vh > 0 else 0.0
+
+
+def _tile_sharpness(gray) -> float:
+    """Median Laplacian variance of 96 px tiles of a 540x960 copy (top/bottom 10 % left out: titles, subtitles)."""
+    import cv2
+    import numpy as np
+    g = cv2.resize(gray, (540, 960), interpolation=cv2.INTER_AREA)
+    lap = cv2.Laplacian(g, cv2.CV_64F)
+    n = 96
+    v = [lap[y:y + n, x:x + n].var() for y in range(96, 960 - 96 - n + 1, n) for x in range(0, 540 - n + 1, n)]
+    return float(np.median(v)) if v else 0.0
+
+
+def sharpness_ratio(video: str, times: List[float], track: Dict[str, Any], base: Dict[str, Any],
+                    ffmpeg: str = "ffmpeg") -> Optional[Dict[str, Any]]:
+    """Laplacian-variance check of a layout before it is rendered: one still per time through the real filtergraph
+    of `track`, compared with the plain 9:16 crop `base` of the same frame. -> {"ratio", "layout", "base"} or None
+    (no frame could be read / a flat black frame: no verdict)."""
+    import subprocess
+    import tempfile
+    import cv2
+    from .smart_crop_adapter import track_graph
+    ratios, lay, bas = [], [], []
+    with tempfile.TemporaryDirectory() as td:
+        for i, t in enumerate(times):
+            vals = []
+            for k, tr in (("l", track), ("b", base)):
+                out = f"{td}/{k}{i}.png"
+                r = subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", video,
+                                    "-frames:v", "1", "-filter_complex", track_graph(tr), out],
+                                   capture_output=True, timeout=60)
+                g = cv2.imread(out, cv2.IMREAD_GRAYSCALE) if r.returncode == 0 else None
+                vals.append(None if g is None else _tile_sharpness(g))
+            if vals[0] is None or vals[1] is None or vals[1] < SHARP_MIN_BASE:
+                continue
+            lay.append(round(vals[0], 1))
+            bas.append(round(vals[1], 1))
+            ratios.append(vals[0] / vals[1])
+    if not ratios:
+        return None
+    ratios.sort()
+    return {"ratio": round(ratios[len(ratios) // 2], 3), "layout": lay, "base": bas}
