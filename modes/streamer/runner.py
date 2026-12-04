@@ -564,7 +564,7 @@ def compose_one(
         _blur_guard(input_video_path, track, clip_an, start, dur, W, H, segment)
     if clip_an is None:
         track["fallback_reason"] = err.split(":", 1)[0] if err else "analysis_failed"
-    zones = text_zones(clip_an, track) if track.get("layout") != "game" else []
+    zones = text_zones(clip_an, track) if _flag("STREAMER_GAME_TEXT", "true") or track.get("layout") != "game" else []
     segment.update({"crop_version": track["crop_version"], "crop_layout": track.get("layout"),
                     "crop_status": track["crop_status"], "crop_fallback_reason": track.get("fallback_reason"),
                     "webcam_source": track.get("webcam_source"), "crop_cam": track.get("cam"),
