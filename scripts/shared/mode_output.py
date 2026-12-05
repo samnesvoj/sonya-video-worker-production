@@ -56,7 +56,8 @@ def _interval(seg: Dict[str, Any]) -> Dict[str, float]:
 _CLIP_KEYS = ("title", "topic_title", "series_index", "series_total", "frame_layout",
               "teaser", "teaser_status", "teaser_error", "output_offset_sec",    # hooks mode (scripts/shared/hooks.py)
               "story", "pieces",                    # storytelling (scripts/shared/story_mode.py)
-              "layout_template", "layout_unified", "render_fallback")   # streamer: one layout per job (2026-11-19)
+              "layout_template", "layout_unified", "render_fallback",   # streamer: one layout per job (2026-11-19)
+              "scene", "scene_detail", "mask_share", "sharpness")       # streamer: no-game scene + blur guards (2026-12-04)
 
 
 def write_selected_segments(output_dir: str, mode: str, selected: Sequence[Dict[str, Any]],

@@ -399,6 +399,65 @@ def webcam_face(analysis: Optional[Dict[str, Any]], W: int, H: int, *, min_prese
     return [float(v) for v in np.median(a, axis=0)]
 
 
+# ── scene: is there a game at all? (buyer 086bd757, 2026-12-04) ─────────────
+# The start of a stream / «just chatting»: the WHOLE frame is the camera (a person on a pink wall, «мы запустились?»).
+# The game layouts then put a face crop in a corner and blow the rest of the frame up behind it, with the «webcam»
+# (= the face) blurred over → a huge blurred face. Such a clip is a talking head: one 9:16 window on the face.
+
+TH_MIN_FACE = 0.10        # face width share of the frame: a webcam overlay on a game is ~3–8 %, a full-screen camera 12–30 %
+TH_MIN_SCORE = 0.8        # painted / game-art faces (a GTA menu poster) score 0.6–0.75 and are not the streamer
+TH_PRESENCE = 0.5         # the face is seen in at least half of the samples
+TH_SMALL_FACE = 0.10      # …while a facecam face beside it is smaller than this share
+TH_SMALL_PRESENCE = 0.3   # and seen in this share of the samples → the big face is a game cut-scene
+TH_RECT_FULL = 0.5        # a «webcam rectangle» covering half the frame or more IS the frame
+
+
+def talking_head(analysis: Optional[Dict[str, Any]], webcam: Optional[Dict[str, Any]], W: int, H: int, *,
+                 min_face: float = TH_MIN_FACE, min_score: float = TH_MIN_SCORE,
+                 presence: float = TH_PRESENCE) -> Optional[Dict[str, Any]]:
+    """-> {"face": median [x, y, w, h], "why": ...} when the clip has no game: a big, steady, confident face in the
+    middle part of the frame that is not inside a small webcam rectangle (or the rectangle covers the frame).
+    None → keep the game layout."""
+    if not analysis or not analysis.get("samples") or not W or not H:
+        return None
+    samples = analysis["samples"]
+    boxes = []
+    for s in samples:
+        big = [f for f in s.get("faces") or [] if len(f) >= 5 and f[4] >= min_score and f[2] >= min_face * W]
+        if big:
+            boxes.append(max(big, key=lambda b: b[2] * b[3])[:4])
+    if len(boxes) < presence * len(samples):
+        return None
+    a = np.array(boxes, dtype=float)
+    fx, fy, fw, fh = (float(v) for v in np.median(a, axis=0))
+    cx, cy = fx + fw / 2, fy + fh / 2
+    # steady: a full-screen camera does not jump around the frame (game cut-scenes with faces do)
+    spread = (np.percentile(a[:, 0] + a[:, 2] / 2, 90) - np.percentile(a[:, 0] + a[:, 2] / 2, 10)) / W
+    if spread > 0.25:
+        return None
+    # a game cut-scene close-up (GTA: a 19 % face) while the real facecam sits in a corner: the small steady faces
+    # of the webcam are there too → the big face is game picture (3tlRKkpgzBE @600 s: 98 % of samples; buyer: 2 %)
+    small = sum(1 for s in samples
+                if any(len(f) >= 5 and f[4] >= 0.6 and f[2] < min(TH_SMALL_FACE * W, 0.5 * fw)
+                       and not (fx <= f[0] + f[2] / 2 <= fx + fw and fy <= f[1] + f[3] / 2 <= fy + fh)
+                       for f in s.get("faces") or []))
+    if small >= TH_SMALL_PRESENCE * len(samples):
+        return None
+    rect = (webcam or {}).get("rect")
+    if rect is not None:
+        rx, ry, rw, rh = (float(v) for v in rect)
+        inside = rx <= cx <= rx + rw and ry <= cy <= ry + rh
+        if inside and rw * rh < TH_RECT_FULL * W * H:
+            return None                            # a big close-up webcam over a game: keep the game layout
+        why = "webcam_rect_is_frame" if inside else "face_outside_webcam_rect"
+    else:
+        if not (0.15 * W <= cx <= 0.85 * W and 0.1 * H <= cy <= 0.8 * H):
+            return None                            # a borderless facecam in a corner of a game
+        why = "no_webcam_rect"
+    return {"face": [round(fx, 1), round(fy, 1), round(fw, 1), round(fh, 1)], "why": why,
+            "face_share": round(fw / W, 3), "presence": round(len(boxes) / float(len(samples)), 2)}
+
+
 def _faces_quick(video: str, t: float, dur: float, n: int = 8) -> Optional[List[float]]:
     """Webcam face from n YuNet looks over [t, t+dur] (survey only; clips use the 10 fps analysis)."""
     from .clip_analysis import MODEL_PATH
@@ -480,7 +539,7 @@ def _grow(b: Sequence[int], m: int, W: int, H: int) -> List[int]:
 # upscaled more than MAX_UPSCALE; a small camera is shown smaller, centred, on a blurred copy of itself.
 
 OUT_W, OUT_H = 1080, 1920
-MAX_UPSCALE = 2.0              # owner: «не растягивать вебку сильнее ×1.5–2»
+MAX_UPSCALE = 1.5              # owner: «не растягивать вебку сильнее ×1.5–2»; 1.5 since 2026-12-04 (buyer 086bd757: blur)
 EDGE_TRIM_MAX = 0.17           # a chat column at the frame edge narrower than this share of the width is cut off
 MIN_TOP_H = 560                # the webcam area never gets less than this (a very tall trimmed game is capped)
 

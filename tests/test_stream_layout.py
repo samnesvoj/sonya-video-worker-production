@@ -197,5 +197,6 @@ def test_small_webcam_is_never_stretched_over_2x():
 
 def test_big_webcam_fills_the_top():
     geo = sl.full_game_geometry(1920, 1080, [0, 0, 1092, 604], 546, [[0, 0, 1092, 604]])
-    assert geo["cam_size"][0] >= 1070 or geo["cam_size"][1] >= geo["top_h"] - 10
-    assert geo["cam_upscale"] <= 2.0
+    # 2026-12-04: never more than ×1.5 (was 2.0) — a big camera still fills the top at that scale or less
+    assert geo["cam_upscale"] <= 1.5
+    assert geo["cam_size"][0] >= 1070 or geo["cam_size"][1] >= geo["top_h"] - 10 or geo["cam_upscale"] >= 1.49

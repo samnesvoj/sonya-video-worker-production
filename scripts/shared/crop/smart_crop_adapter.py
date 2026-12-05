@@ -648,9 +648,11 @@ def text_zones(analysis: Optional[Dict[str, Any]], track: Dict[str, Any], *, out
                out_h: int = OUTPUT_HEIGHT, hold: float = 0.5) -> List[List[float]]:
     """Where burned-in source text lands in the OUTPUT frame: [[t0, t1, y_top, y_bottom], …]
     (clip time, output pixels), mapped through the same layout the renderer uses."""
+    if track.get("layout") == "game":
+        return _game_text_zones(analysis, track, out_w=out_w, out_h=out_h, hold=hold)
     W, H = int(track.get("source_width") or 0), int(track.get("source_height") or 0)
-    if not analysis or not W or not H or track.get("layout") == "game":
-        return []      # game layout: subtitles live on the seam; the HUD / kill feed is not a «title»
+    if not analysis or not W or not H:
+        return []
     sp = track.get("split") or {}
     spans: List[Tuple[float, float, float]] = []
     for smp in analysis.get("text") or []:
@@ -691,6 +693,48 @@ def text_zones(analysis: Optional[Dict[str, Any]], track: Dict[str, Any], *, out
                     ys.append((max(0.0, a), min(float(out_h), b)))
         if ys:
             spans.append((t, min(a for a, _ in ys), max(b for _, b in ys)))
+    return _merge_spans(spans, hold)
+
+
+GAME_TEXT_MIN_Y = 0.55     # only the lower part of the game: its own dialogue subtitles / prompts (not the HUD)
+
+
+def _game_text_zones(analysis: Optional[Dict[str, Any]], track: Dict[str, Any], *, out_w: int, out_h: int,
+                     hold: float) -> List[List[float]]:
+    """Full-screen game templates (2 bubble, 4 corner): the game's OWN subtitles in the output frame.
+    2026-12-04 (re-cut of buyer 086bd757, clip 7): GTA dialogue subtitles grow to 3 lines and reached our
+    subtitles on the fixed seam line — the cue moves above them now (subtitles.placement)."""
+    kind = (track.get("tpl") or {}).get("kind")
+    game = track.get("game")
+    if not analysis or kind not in ("bubble", "corner") or not game:
+        return []      # templates 1/3/5: the game strip sits below the seam, our subtitles never reach it
+    gx, gy, gw, gh = (float(v) for v in game)
+    if gw <= 0 or gh <= 0:
+        return []
+    k = max(out_w / gw, out_h / gh)                     # _full_game: scale to cover 1080x1920, centre crop
+    dx, dy = (gw * k - out_w) / 2.0, (gh * k - out_h) / 2.0
+    masks = track.get("game_masks") or []
+    spans: List[Tuple[float, float, float]] = []
+    for smp in analysis.get("text") or []:
+        ys: List[Tuple[float, float]] = []
+        for x, y, w, h in list(smp.get("boxes") or []) + list(smp.get("captions") or []):
+            if y + h / 2.0 < gy + GAME_TEXT_MIN_Y * gh or not (gx <= x + w / 2.0 <= gx + gw):
+                continue
+            rx, ry = x - gx, y - gy
+            if any(mx <= rx + w / 2.0 <= mx + mw and my <= ry + h / 2.0 <= my + mh for mx, my, mw, mh in masks):
+                continue                                # inside the blurred-over webcam / chat box
+            x0, x1 = rx * k - dx, (rx + w) * k - dx
+            if x1 <= 0 or x0 >= out_w:
+                continue                                # cropped away at the sides
+            a, b = ry * k - dy, (ry + h) * k - dy
+            if b > 0 and a < out_h:
+                ys.append((max(0.0, a), min(float(out_h), b)))
+        if ys:
+            spans.append((float(smp["t"]), min(a for a, _ in ys), max(b for _, b in ys)))
+    return _merge_spans(spans, hold)
+
+
+def _merge_spans(spans: List[Tuple[float, float, float]], hold: float) -> List[List[float]]:
     zones: List[List[float]] = []
     for t, a, b in spans:
         if zones and t - hold <= zones[-1][1] + 1e-6:

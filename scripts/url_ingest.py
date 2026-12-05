@@ -111,6 +111,31 @@ def _max_bytes(mode: Optional[str] = None) -> int:
     return int(os.environ.get("MAX_UPLOAD_SIZE_MB", "2048")) * 1024 * 1024
 
 
+def length_tolerance_sec(cap_sec: float) -> int:
+    """Slack over every length limit (owner 2026-12-04): a stream «on the hour» lasts 60:30–62:00 and a 60-min
+    segment comes out a second longer at keyframes — buyer 242d3a45 was refused «60 мин, максимум 60».
+    max(3 min, 5 %)."""
+    return int(max(180.0, 0.05 * float(cap_sec or 0)))
+
+
+def over_cap(duration_sec: Optional[float], cap_sec: Optional[float]) -> bool:
+    """True only when the length is past the limit AND its tolerance."""
+    if duration_sec is None or not cap_sec:
+        return False
+    return float(duration_sec) > float(cap_sec) + length_tolerance_sec(cap_sec)
+
+
+def fmt_len(sec: float) -> str:
+    """3680 → «61 мин 20 с»; 3600 → «60 мин»."""
+    sec = int(round(float(sec)))
+    m, s = divmod(sec, 60)
+    return f"{m} мин {s} с" if s else f"{m} мин"
+
+
+def too_long_message(duration_sec: float, cap_sec: float) -> str:
+    return f"Видео длиннее, чем позволяет тариф: {fmt_len(duration_sec)}, максимум — {int(cap_sec) // 60} мин."
+
+
 def _max_duration_sec(mode: Optional[str] = None) -> int:
     if mode == "streamer":
         return int(os.environ.get("STREAMER_URL_MAX_DURATION_SEC",
@@ -392,10 +417,9 @@ def probe(url: str, platform: str, mode: Optional[str] = None,
         raise DownloadFailed(f"probe failed: {exc}") from exc
 
     duration = info.get("duration")
-    if duration and duration > duration_cap:
+    if duration and over_cap(duration, duration_cap):
         raise DownloadLimitExceeded(
-            f"Видео слишком длинное ({int(duration // 60)} мин). "
-            f"Максимум — {duration_cap // 60} мин.",
+            too_long_message(duration, duration_cap),
             duration_sec=float(duration), cap_sec=int(duration_cap),
         )
 
