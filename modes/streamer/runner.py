@@ -614,6 +614,12 @@ def compose_one(
         words_out = [dict(w, start=w["start"] + (insert["dur"] if w["start"] >= insert["at"] else 0.0),
                           end=w["end"] + (insert["dur"] if w["start"] >= insert["at"] else 0.0)) for w in words_out]
     out_dur = body + (insert["dur"] if insert else 0.0)
+    # text zones are clip-analysis time (source, relative to `start`); the subtitles live on the cut timeline
+    zones = jc.remap_spans(zones, pieces, offset=start) if zones else []
+    if insert and zones:
+        sh = lambda z: insert["dur"] if z[0] >= insert["at"] else 0.0      # zones after the ad move by its length
+        zones = [[z[0] + sh(z), z[1] + sh(z)] + list(z[2:]) for z in zones]
+    segment["crop_text_zones"] = zones
     sub_path = None
     subs = crop.get("subtitles") or {}
     if subs.get("mode") == "burn":
