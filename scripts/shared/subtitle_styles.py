@@ -70,6 +70,9 @@ class Preset:
     border_style: int = 1  # 1 outline, 3 opaque box
     glass: bool = False    # liquid-glass pill: the video behind the text is blurred + frosted (renderer)
     gradient: Tuple[str, ...] = ()  # "#RRGGBB" stops: the spoken / key word is coloured letter by letter along them
+    palette: Tuple[str, ...] = ()   # spoken-word colours cycled word by word (overrides `active`)
+    blur: float = 0.0      # edge blur in px: soft glow around the outline (neon)
+    hollow: bool = False   # outline-only letters; the spoken word is filled
 
 
 # owner 2026-11-18 (Streamer): «как наши жёлтые, но цвет фиолетово-розово-оранжевый» — Instagram-like stops,
@@ -142,6 +145,26 @@ PRESETS: Dict[str, Preset] = {p.id: p for p in [
     # spoken / key word instead of yellow. Streamer default; a choice («Градиент») in the other modes.
     Preset("gradient", "Градиент (фиолетовый → розовый → оранжевый)", "Montserrat Black", 82, True, 4, 16, 2,
            "&H00FFFFFF", "&H00000000", 6, 0, "word", active="&H007A35F0", grow=112, gradient=IG_GRADIENT),
+    # ── v2 (owner 2026-12-19: «добавь разнообразные субтитры»): all on the bundled Montserrat / Dela ──
+    Preset("neon", "Неон", "Montserrat Black", 78, True, 3, 14, 2,
+           "&H00FFFFFF", "&H00FFD21E", 5, 0, "word", active="&H00FF3CF0", grow=108, blur=4),
+    Preset("blackbox", "Чёрная плашка", "Montserrat ExtraBold", 68, False, 4, 18, 2,
+           "&H00FFFFFF", "&H00141414", 14, 0, "box", active="&H00C77F87", border_style=3, back="&H00141414"),
+    Preset("comic", "Комикс", "Dela Gothic One", 84, True, 3, 12, 2,
+           "&H0000E5FF", "&H00000000", 9, 4, "word", active="&H00FFFFFF", grow=100, pop=True),
+    Preset("rainbow", "Разноцветные слова", "Montserrat Black", 80, True, 3, 14, 2,
+           "&H00FFFFFF", "&H00000000", 6, 2, "word", active="&H0000E5FF", grow=108,
+           palette=("&H0000E5FF", "&H0066FF3C", "&H00FF8A2B", "&H00B450F0", "&H004B5CFF")),
+    Preset("hollow", "Контур без заливки", "Montserrat Black", 86, True, 3, 14, 2,
+           "&HFFFFFFFF", "&H00FFFFFF", 3.5, 6, "word", active="&H00FFFFFF", grow=106, hollow=True),
+    Preset("fire", "Огонь", "Montserrat Black", 84, True, 3, 14, 2,
+           "&H0000A5FF", "&H0000009A", 6, 4, "word", active="&H00FFFFFF", grow=110),
+    Preset("ice", "Лёд", "Montserrat ExtraBold", 78, False, 4, 18, 2,
+           "&H00FFF2E6", "&H00502800", 5, 3, "word", active="&H00FFE04B", grow=106),
+    Preset("soft", "Нежные, фирменный фиолетовый", "Montserrat SemiBold", 66, False, 5, 22, 2,
+           "&H00FFFFFF", "&H50000000", 2, 2, "word", active="&H00C77F87", grow=106),
+    Preset("bubble", "Пузыри", "Dela Gothic One", 78, False, 3, 12, 2,
+           "&H00C86EFF", "&H00FFFFFF", 7, 3, "word", active="&H0000E5FF", grow=106, pop=True),
 ]}
 DEFAULT = "highlight"
 
@@ -235,6 +258,7 @@ def to_ass(words: List[Word], preset_id: str, clip_duration: float, play_res: Tu
         pos = f"{{\\an8\\pos({w // 2},{int(hook_top)})}}" if hook_top is not None else ""
         ev.append(f"Dialogue: 1,{_ass_time(0.0)},{_ass_time(min(3.2, clip_duration))},Hook,,0,0,0,,"
                   f"{{\\fad(150,300)}}{pos}{_wrap_hook(hook, font=hook_font)}")
+    fill_on, fill_off = ("\\1a&H00&", "\\1a&HFF&") if p.hollow else ("", "")
     kw = {_norm(k) for k in keywords or [] if _norm(k)}
     gs = groups(words, p, clip_duration)
     for gi, g in enumerate(gs):
@@ -244,6 +268,8 @@ def to_ass(words: List[Word], preset_id: str, clip_duration: float, play_res: Tu
         rows = _wrap(texts, p.max_chars, p.lines)
         cue = Cue(g[0].start, g_end, [" ".join(texts[i] for i in r) for r in rows], len(g))
         pos = placement(cue, st, play_res, centered, avoid)
+        if p.blur:
+            pos += f"{{\\blur{p.blur:g}}}"
 
         def line(active: Optional[int]) -> str:
             parts = []
@@ -256,9 +282,10 @@ def to_ass(words: List[Word], preset_id: str, clip_duration: float, play_res: Tu
                         reset = f"{{\\c{p.primary}&" + ("\\fscx100\\fscy100" if active == i else "") + "}"
                         seg.append(grow + gradient_word(texts[i], p.gradient) + reset)
                     elif active == i and p.active:
-                        tag = (f"{{\\c{p.active}&\\fscx{p.grow}\\fscy{p.grow}}}" if p.mode != "box" else
-                               f"{{\\3c{p.active}&\\c&H00FFFFFF&}}")
-                        reset = (f"{{\\c{p.primary}&\\fscx100\\fscy100}}" if p.mode != "box" else
+                        act = p.palette[(gi + i) % len(p.palette)] if p.palette else p.active
+                        tag = (f"{{\\c{act}&{fill_on}\\fscx{p.grow}\\fscy{p.grow}}}" if p.mode != "box" else
+                               f"{{\\3c{act}&\\c&H00FFFFFF&}}")
+                        reset = (f"{{\\c{p.primary}&{fill_off}\\fscx100\\fscy100}}" if p.mode != "box" else
                                  f"{{\\3c{p.outline_color}&\\c{p.primary}&}}")
                         seg.append(tag + t + reset)
                     elif _norm(texts[i]) in kw and p.active:
