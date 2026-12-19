@@ -203,9 +203,17 @@ def _download(spec: Mapping[str, Any], dest_dir: Path) -> Tuple[str, Dict[str, A
     plat = {"YouTube": "youtube", "Rutube": "rutube", "VK": "vk", "TikTok": "tiktok"}[spec["platform"]]
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True, "socket_timeout": 30,
             "http_headers": {"User-Agent": ui._UA}, **ui._youtube_opts(plat)}
+    target = ui.canonical_url(url, plat)
     try:
-        with ui.yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(ui.canonical_url(url, plat), download=False) or {}
+        try:
+            with ui.yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False) or {}
+        except Exception as exc0:                         # noqa: BLE001 - YouTube «confirm you're not a bot»: the same cookie retry as url_ingest.probe
+            if not (plat == "youtube" and ui._is_bot_check(exc0) and ui.cookies_configured()):
+                raise
+            with ui._CookieCopy() as ck:
+                with ui.yt_dlp.YoutubeDL({**opts, "cookiefile": ck}) as ydl:
+                    info = ydl.extract_info(target, download=False) or {}
     except Exception as exc:                              # noqa: BLE001
         raise GameplayBgError("probe_failed", type(exc).__name__)
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
