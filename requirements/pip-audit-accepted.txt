@@ -1,0 +1,36 @@
+# Advisories accepted for pip-audit (ci.yml reads the first column). One written reason per package.
+# filelock 4.2.9 (2026-12-19, owner asked to turn CI green): advisories about lock-file handling; the worker uses filelock only
+# through huggingface/torch downloads inside its own container with no untrusted local users. The fix (>=4.3.0) changes
+# requirements/worker.lock.txt, and bootstrap refuses a release whose lock differs from the one baked into the base image
+# (SONYA_BASE_LOCK_SHA256) - so it needs a rebuilt base image + new SONYA_WORKER_IMAGE digest. Do that together with the next
+# dependency refresh and then delete this file.
+CVE-2026-144333
+CVE-2026-144334
+CVE-2026-144335
+CVE-2026-144336
+CVE-2026-144338
+CVE-2026-144339
+CVE-2026-144340
+CVE-2026-144342
+CVE-2026-144349
+CVE-2026-144350
+CVE-2026-144351
+CVE-2026-144352
+CVE-2026-144353
+CVE-2026-144381
+CVE-2026-144382
+CVE-2026-144383
+CVE-2026-144384
+CVE-2026-144385
+CVE-2026-144386
+CVE-2026-144387
+CVE-2026-144388
+CVE-2026-144389
+CVE-2026-144391
+CVE-2026-144392
+CVE-2026-144393
+CVE-2026-144394
+CVE-2026-144395
+CVE-2026-144403
+CVE-2026-144404
+CVE-2026-144405
