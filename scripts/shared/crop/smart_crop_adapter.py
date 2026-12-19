@@ -820,7 +820,7 @@ def full_game_graph(track: Dict[str, Any]) -> str:
     parts = [f"split=3[fa][fb][fc]",
              f"[fa]crop={cw_}:{ch_}:{cx}:{cy},{','.join(polish)},setsar=1[camf]",
              # backdrop: the whole frame, blurred and dimmed (a small webcam blown up 5x as a backdrop looked odd)
-             f"[fb]scale=-2:{top_h},crop={OUTPUT_WIDTH}:{top_h},gblur=sigma=30,eq=brightness=-0.2:saturation=0.75,"
+             f"[fb]scale={OUTPUT_WIDTH}:{top_h}:force_original_aspect_ratio=increase,crop={OUTPUT_WIDTH}:{top_h},gblur=sigma=30,eq=brightness=-0.2:saturation=0.75,"
              f"setsar=1[cbg]",
              f"[cbg][camf]overlay={px}:{py}[top]"]
     g = f"[fc]crop={gw}:{gh}:{gx}:{gy}"

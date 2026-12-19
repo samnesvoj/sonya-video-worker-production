@@ -21,6 +21,8 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
@@ -34,8 +36,11 @@ MAX_BYTES = int(os.environ.get("SONYA_GBG_MAX_MB", "700")) * 1024 * 1024
 MAX_HEIGHT = 1080
 SECTION_S = 600                  # a longer video (typical: an hour of Subway Surfers) -> only this many seconds are fetched
 MAX_SOURCE_S = int(os.environ.get("SONYA_GBG_MAX_SOURCE_S", str(4 * 3600)))     # …and only from videos up to 4 h
-CAPTION_COLOR = "A8A8A8"         # grey, readable on any gameplay with the dark outline
-CAPTION_SIZE = 30
+CAPTION_COLOR = "FFFFFF"         # white, drawn OVER the gameplay at CAPTION_ALPHA (owner 2026-12-19: «поверх, полупрозрачным»)
+CAPTION_ALPHA = 0x66             # ASS alpha of the text: 0x00 opaque … 0xFF invisible; 0x66 = 60 % visible
+CAPTION_OUTLINE_ALPHA = 0xB0     # thin dark rim (itself translucent): keeps white letters readable on a near-white gameplay
+CAPTION_SHADOW_ALPHA = 0x90      # soft shadow behind the letters
+CAPTION_SIZE = 32
 CAPTION_MARGIN_BOTTOM = 150      # px from the frame bottom to the text baseline (inside the safe zone)
 CAPTION_MAX_W = 940.0            # px of text (frame 1080, 70 px of air on each side)
 STATUS_OK = "ok"
@@ -151,10 +156,11 @@ def caption_ass(spec: Mapping[str, Any], duration: float) -> str:
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
         "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding",
-        f"Style: GbgCap,Montserrat SemiBold,{CAPTION_SIZE},&H00{bgr},&H00{bgr},&H00000000,&H80000000,"
-        f"0,0,0,0,100,100,0.3,0,1,3.2,1.5,2,70,70,{CAPTION_MARGIN_BOTTOM},1",
+        # picked by eye on white / green / near-black gameplay (2026-12-19): text 60 %, thin 31 % rim, soft shadow
+        f"Style: GbgCap,Montserrat SemiBold,{CAPTION_SIZE},&H{CAPTION_ALPHA:02X}{bgr},&H{CAPTION_ALPHA:02X}{bgr},"
+        f"&H{CAPTION_OUTLINE_ALPHA:02X}000000,&H{CAPTION_SHADOW_ALPHA:02X}000000,0,0,0,0,100,100,0.3,0,1,1.6,1.4,2,70,70,{CAPTION_MARGIN_BOTTOM},1",
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-        f"Dialogue: 0,{t(0)},{t(end)},GbgCap,,0,0,0,,{text}", ""])
+        f"Dialogue: 0,{t(0)},{t(end)},GbgCap,,0,0,0,,{{\\blur0.8}}{text}", ""])
 
 
 # ── the background file (download once, cache by link) ─────────────────────────────────────────────────
@@ -232,7 +238,25 @@ def _download(spec: Mapping[str, Any], dest_dir: Path) -> Tuple[str, Dict[str, A
     return path, {"title": _clean(info.get("title"), 120), "author": _clean(info.get("uploader") or info.get("channel"), 80)}
 
 
+_FETCH_LOCK = threading.Lock()       # clips of one job render in parallel threads: the background is fetched once
+_FAILED: Dict[str, Tuple[float, str]] = {}   # cache dir|link -> (when, code): a failed link is not retried by every clip of the job
+FAILED_TTL_S = 600
+
+
 def fetch(spec: Mapping[str, Any], cache_dir: Path, ffmpeg: str, *, download=None) -> Dict[str, Any]:
+    key = f"{cache_dir}|{spec['url']}"                    # per project cache: another job (another try) starts clean
+    with _FETCH_LOCK:
+        bad = _FAILED.get(key)
+        if bad and time.time() - bad[0] < FAILED_TTL_S:
+            raise GameplayBgError(bad[1])
+        try:
+            return _fetch(spec, cache_dir, ffmpeg, download=download)
+        except GameplayBgError as exc:
+            _FAILED[key] = (time.time(), exc.code)
+            raise
+
+
+def _fetch(spec: Mapping[str, Any], cache_dir: Path, ffmpeg: str, *, download=None) -> Dict[str, Any]:
     """Local, checked background for ``spec``: {"path","duration","width","height","title","author"}. Cached by link in
     cache_dir (a second clip / job of the same project does not download again). Raises GameplayBgError(code)."""
     download = download or _download
@@ -415,6 +439,16 @@ def prepare(params: Mapping[str, Any], cache_dir: Path, ffmpeg: str, report: Dic
         raw = (params.get("gameplay_bg") or (params.get("settings") or {}).get("gameplay_bg")) if isinstance(params, Mapping) else None
         if raw:
             report["gameplay_bg_status"] = "failed:bad_url"
+        return None
+    return prepare_spec(spec, cache_dir, ffmpeg, report, download=download)
+
+
+def prepare_spec(spec: Mapping[str, Any], cache_dir: Path, ffmpeg: str, report: Dict[str, Any], *, download=None) -> Optional[Dict[str, Any]]:
+    """The same for an already normalised spec (the streamer keeps it in its crop hints and prepares it per clip: the cache
+    makes that free). Never raises."""
+    spec = normalize(spec)
+    if spec is None:
+        report["gameplay_bg_status"] = "failed:bad_url"
         return None
     from scripts.shared.crop import smart_crop_adapter as sca
     if (sca.OUTPUT_WIDTH, sca.OUTPUT_HEIGHT) != (W, H):               # «2K» jobs: layout is 1080x1920 only

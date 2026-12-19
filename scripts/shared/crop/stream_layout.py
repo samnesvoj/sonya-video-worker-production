@@ -541,6 +541,7 @@ def _grow(b: Sequence[int], m: int, W: int, H: int) -> List[int]:
 OUT_W, OUT_H = 1080, 1920
 MAX_UPSCALE = 1.5              # owner: «не растягивать вебку сильнее ×1.5–2»; 1.5 since 2026-12-04 (buyer 086bd757: blur)
 EDGE_TRIM_MAX = 0.17           # a chat column at the frame edge narrower than this share of the width is cut off
+MIN_TOP_H_HALF = 300           # …and in the top half of a «Геймплей-фон» frame (1080x960): game 16:9 = 608, webcam 352
 MIN_TOP_H = 560                # the webcam area never gets less than this (a very tall trimmed game is capped)
 
 
@@ -619,12 +620,22 @@ def cam_fit(rect: Sequence[float], face_cx: float, top_h: int, *, out_w: int = O
 
 
 def full_game_geometry(W: int, H: int, cam_rect: Sequence[float], face_cx: float,
-                       avoid: Sequence[Sequence[float]], *, max_up: float = MAX_UPSCALE) -> Dict[str, Any]:
+                       avoid: Sequence[Sequence[float]], *, max_up: float = MAX_UPSCALE,
+                       out_h: int = OUT_H) -> Dict[str, Any]:
     """Output geometry of the full-game layout: game box + masks, game height on screen, webcam crop / size /
-    position (centred in the area above the game)."""
+    position (centred in the area above the game).
+    out_h < OUT_H («Геймплей-фон», 2026-12-19): the same layout in the TOP HALF (1080 x 960) of the frame. The whole game
+    still fits 1080 wide (16:9 -> 608 px), the webcam gets the rest (>= MIN_TOP_H_HALF); a game taller than that
+    is trimmed top / bottom (centred, masks follow) instead of being squeezed."""
     game, masks = game_region(W, H, avoid)
-    game_h = min(OUT_H - MIN_TOP_H, _even(OUT_W * game[3] / float(game[2])))
-    top_h = OUT_H - game_h
+    if out_h < OUT_H:
+        game_h = min(out_h - MIN_TOP_H_HALF, _even(OUT_W * game[3] / float(game[2])))
+        if _even(OUT_W * game[3] / float(game[2])) > game_h:
+            from .stream_templates import _crop_box
+            game, masks = _crop_box(game, masks, OUT_W / float(game_h))
+    else:
+        game_h = min(OUT_H - MIN_TOP_H, _even(OUT_W * game[3] / float(game[2])))
+    top_h = out_h - game_h
     crop, size = cam_fit(cam_rect, face_cx, top_h, max_up=max_up)
     pos = [(OUT_W - size[0]) // 2 // 2 * 2, (top_h - size[1]) // 2 // 2 * 2]
     return {"game": game, "game_masks": masks, "game_h": game_h, "top_h": top_h, "cam": crop, "cam_size": size,
@@ -633,7 +644,7 @@ def full_game_geometry(W: int, H: int, cam_rect: Sequence[float], face_cx: float
 
 def stream_game_track(analysis: Optional[Dict[str, Any]], layout: Dict[str, Any], duration: float, *,
                       width: int, height: int, survey_rects: Sequence[Dict[str, Any]] = (),
-                      max_up: float = MAX_UPSCALE) -> Optional[Dict[str, Any]]:
+                      max_up: float = MAX_UPSCALE, out_h: int = OUT_H) -> Optional[Dict[str, Any]]:
     """Full-game layout track (game-v3): top = ONLY the webcam (inside its rectangle, never upscaled more than
     max_up, on a blurred copy of itself), bottom = the WHOLE game fit to 1080 wide, edge chat columns trimmed,
     the webcam / chat boxes on the game blurred over. Subtitles go right above the game (the seam).
@@ -662,7 +673,8 @@ def stream_game_track(analysis: Optional[Dict[str, Any]], layout: Dict[str, Any]
         cam_rect = fallback_cam(face, W, H, chat, aspect=16 / 9.0)
         source = "face_window"
     face_cx = face[0] + face[2] / 2 if face is not None else cam_rect[0] + cam_rect[2] / 2
-    geo = full_game_geometry(W, H, cam_rect, face_cx, chat + [rect if rect is not None else cam_rect], max_up=max_up)
+    geo = full_game_geometry(W, H, cam_rect, face_cx, chat + [rect if rect is not None else cam_rect], max_up=max_up,
+                             out_h=out_h)
     game = geo["game"]
     cov = sum(_overlap(game, a) for a in chat) / float(game[2] * game[3])
     return {"crop_version": "game-v3", "layout": "game", "crop_status": "tracked", "fallback_reason": None,

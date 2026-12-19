@@ -15,6 +15,13 @@ HAS_LIBASS = Path(FFMPEG).is_file() and "--enable-libass" in subprocess.run(
     [FFMPEG, "-hide_banner", "-buildconf"], capture_output=True, text=True).stdout
 
 
+@pytest.fixture(autouse=True)
+def _fresh_failed_cache():
+    g._FAILED.clear()                 # a failed link is remembered for 10 min per process: tests reuse the same links
+    yield
+    g._FAILED.clear()
+
+
 # ── validation ──────────────────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("url,plat", [
     ("https://www.youtube.com/watch?v=abc", "YouTube"), ("https://youtu.be/abc", "YouTube"),
@@ -73,13 +80,17 @@ def test_caption_text_variants():
 def test_caption_ass_style_and_fit():
     spec = {"title": "Очень длинное название ролика " * 8, "author": "Автор", "platform": "YouTube"}
     ass = g.caption_ass(spec, 31.4)
-    assert "Montserrat SemiBold,30,&H00A8A8A8" in ass and ",0:00:31.40," in ass
+    # owner 2026-12-19: white text ~60 % visible OVER the gameplay (ASS alpha 0x66), thin translucent rim + soft shadow
+    assert f"Montserrat SemiBold,{g.CAPTION_SIZE},&H66FFFFFF,&H66FFFFFF,&HB0000000,&H90000000" in ass and ",0:00:31.40," in ass
+    assert 0.5 <= (255 - g.CAPTION_ALPHA) / 255 <= 0.7                  # «прозрачность ~55–65 %»: the letters are 55–70 % visible
+    style = [l for l in ass.splitlines() if l.startswith("Style: GbgCap")][0].split(",")
+    assert style[-1] == "1" and int(style[-2]) == g.CAPTION_MARGIN_BOTTOM and int(style[-3]) == 70 and style[-5] == "2"     # bottom-centre, inside the safe zone
     line = [l for l in ass.splitlines() if l.startswith("Dialogue")][0]
     assert line.endswith("…  · Автор, YouTube".replace("  ", " ")) or line.endswith("… · Автор, YouTube")   # title cut, rest kept
     from scripts.shared.subtitle_styles import _text_width
     for sp in (spec, {"title": "x" * 300, "platform": "VK"}, {"title": "", "author": "A" * 80, "platform": "TikTok"},
                {"title": "Ш" * 200, "author": "Б" * 80, "platform": "Rutube"}):
-        assert _text_width(g.fit_caption(sp), "Montserrat SemiBold", 30) <= g.CAPTION_MAX_W + 1, sp
+        assert _text_width(g.fit_caption(sp), "Montserrat SemiBold", g.CAPTION_SIZE) <= g.CAPTION_MAX_W + 1, sp
     short = {"title": "Run", "author": "Bob", "platform": "VK"}
     assert g.fit_caption(short) == "Фон: Run · Bob, VK"                               # short captions are untouched
 
@@ -198,6 +209,7 @@ def test_prepare_never_raises_and_reports(tmp_path):
     def odd(spec, d):
         raise ValueError("weird")
     rep = {}
+    g._FAILED.clear()
     assert g.prepare({"gameplay_bg": {"url": "https://youtu.be/a"}}, tmp_path, FFMPEG, rep, download=odd) is None
     assert rep["gameplay_bg_status"] == "failed:ValueError"
 

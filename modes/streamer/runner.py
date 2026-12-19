@@ -65,6 +65,10 @@ def streamer_crop(params: Dict[str, Any], input_video_path: str, work_dir: str) 
     filler = split_filler.normalize(params, settings)          # bottom_filler none|gameplay|asmr (+ filler_id, filler_top_h)
     if filler["mode"] != "none":
         crop["bottom_filler"] = filler
+    from scripts.shared import gameplay_bg
+    gbg_spec = gameplay_bg.spec_from_params(params)           # «Геймплей-фон» (2026-12-19): settings.gameplay_bg, validated
+    if gbg_spec:
+        crop["gameplay_bg"] = gbg_spec                        # travels with the crop hints (batch flow: analysis -> compose)
     # layout_template 1..5 (site choice; default 1 = webcam on top / game below), nick for template 5's caption
     from scripts.shared.crop.stream_templates import normalize_template
     crop["layout_template"] = normalize_template(params.get("layout_template", settings.get("streamer_layout", settings.get("layoutTemplate"))))
@@ -495,6 +499,7 @@ def compose_one(
     output_path: str,
     segment: Dict[str, Any],
     crop_hints: Optional[Dict[str, Any]] = None,
+    _no_gbg: bool = False,
 ) -> str:
     """Render ONE clip (no ASR, no whole-video analysis). Raises on failure. Updates ``segment`` in place
     with the crop / subtitle / render report (layout, webcam source, encoder, seconds)."""
@@ -502,6 +507,7 @@ def compose_one(
     from scripts.shared.crop.smart_crop_adapter import crop_track_v2, text_zones
     from scripts.shared.cut_profile import ensure_render_args
     from scripts.shared.subtitles import subtitles_for_clip
+    from scripts.shared import gameplay_bg
 
     hints = crop_hints or {}
     if hints.get("version") != STREAMER_VERSION:      # a v1 batch row: still render it the v2 way
@@ -521,6 +527,10 @@ def compose_one(
     track = None
     from scripts.shared import split_filler
     filler = crop.get("bottom_filler") if (crop.get("bottom_filler") or {}).get("mode", "none") != "none" else None
+    gbg = None if _no_gbg else _gameplay_bg(crop, output_path, segment)     # «Геймплей-фон»: {"spec","bg"} or None (usual clip)
+    if gbg:
+        filler = None                                 # the user's own gameplay wins over a library filler
+        segment.pop("gameplay_bg_status", None)
     if filler:                                        # split-screen: the top is the streamer's face/webcam only, never the game
         crop["layout"], crop["layout_template"] = "person", 1
     if crop.get("layout") == "game":
@@ -551,13 +561,23 @@ def compose_one(
         else:
             segment["scene"] = "game"
             track = sl.stream_game_track(clip_an, lay, dur, width=W, height=H,
-                                         survey_rects=(hints.get("survey") or {}).get("rects") or [])
+                                         survey_rects=(hints.get("survey") or {}).get("rects") or [],
+                                         **({"out_h": gameplay_bg.HALF} if gbg else {}))
     if track is None:
         track = crop_track_v2(clip_an, dur, width=W, height=H, fill=segment.get("scene") == "talking_head")
         track.setdefault("layout", "person")
     track.setdefault("webcam_source", None)
     from scripts.shared.crop.stream_templates import apply_template
-    if not filler:
+    if gbg:
+        # the stream picture lives in the TOP HALF (1080x960): the webcam strip + the whole game (template 1 geometry; the
+        # corner / bubble / framed looks need the full frame). No game / no webcam: a 9:8 window on the face (virality's way)
+        if track.get("layout") == "game":
+            track["template"] = 1
+        else:
+            track = gameplay_bg.top_track(track, W, H, gameplay_bg.face_center_y(clip_an, start, dur))
+        segment["gameplay_bg_top"] = ("game" if track.get("layout") == "game" else "wrap" if track.get("gbg_wrap")
+                                      else "fit" if track.get("layout") == "fit" else "9x8")
+    elif not filler:
         track = apply_template(track, crop.get("layout_template"), nick=crop.get("streamer_name"))
     segment["layout_template"] = track.get("template")
     if track.get("layout") == "game":
@@ -565,6 +585,8 @@ def compose_one(
     if clip_an is None:
         track["fallback_reason"] = err.split(":", 1)[0] if err else "analysis_failed"
     zones = text_zones(clip_an, track) if _flag("STREAMER_GAME_TEXT", "true") or track.get("layout") != "game" else []
+    if gbg:
+        zones = []                                    # the speech subtitles sit on the gameplay half: the stream's own text stays free
     segment.update({"crop_version": track["crop_version"], "crop_layout": track.get("layout"),
                     "crop_status": track["crop_status"], "crop_fallback_reason": track.get("fallback_reason"),
                     "webcam_source": track.get("webcam_source"), "crop_cam": track.get("cam"),
@@ -626,7 +648,9 @@ def compose_one(
         ass = Path(output_path).with_suffix(".ass")
         game = track.get("layout") == "game"
         centered = None
-        if filler:                                     # captions on the seam between the face and the filler
+        if gbg:                                        # captions just under the seam, on the gameplay (never on the face / the game)
+            centered = split_filler.seam_intervals(out_dur, gameplay_bg.HALF + STREAMER_SUB_DROP)
+        elif filler:                                   # captions on the seam between the face and the filler
             centered = split_filler.seam_intervals(out_dur, filler["top_h"])
         elif game:                                       # full-game layout: right above the game; old one: the seam
             centered = [[0.0, round(out_dur, 3), track["seam_y"]]] if track.get("seam_y") else [[0.0, round(out_dur, 3)]]
@@ -645,6 +669,30 @@ def compose_one(
     overlays, vfx = (_comment_overlays(segment, com, pieces, out_dur, glitch_at, track, output_path)
                      if com else ([], None))
     from scripts.shared.crop.smart_crop_adapter import render_pieces, ffmpeg_bin
+    if gbg:
+        tmp = str(Path(output_path).with_suffix(".top.mp4"))
+        try:
+            render_pieces(input_video_path, tmp, pieces, track, start, fps=fps,
+                          has_audio=bool(hints.get("has_audio", True)), insert=insert, subtitle_path=None, report=segment,
+                          overlays=overlays, vfx=vfx)
+            ok = gameplay_bg.apply(tmp, output_path, gbg["bg"], gbg["spec"], seed=f"{gbg['spec']['url']}:{start}",
+                                   ass=sub_path, work_dir=Path(output_path).parent.parent / "gbg_tmp", ffmpeg=ffmpeg_bin(),
+                                   report=segment)
+        except Exception as exc:                       # noqa: BLE001 - never lose the clip because of the background
+            logger.warning("[streamer] gameplay background render failed: %s", str(exc)[:200])
+            ok = False
+            segment["gameplay_bg_status"] = "failed:render"
+        Path(tmp).unlink(missing_ok=True)
+        if ok:
+            return output_path
+        status = segment.get("gameplay_bg_status") or "failed:render"
+        for ov in overlays:
+            Path(ov["path"]).unlink(missing_ok=True)
+        for k in ("gameplay_bg", "gameplay_bg_top", "subtitle_status", "subtitle_burn", "subtitle_hook"):
+            segment.pop(k, None)
+        out = compose_one(input_video_path, output_path, segment, crop_hints=crop_hints, _no_gbg=True)   # the usual clip
+        segment["gameplay_bg_status"] = status
+        return out
     if filler:
         tmp = str(Path(output_path).with_suffix(".top.mp4"))
         render_pieces(input_video_path, tmp, pieces, track, start, fps=fps,
@@ -663,6 +711,23 @@ def compose_one(
     for ov in overlays:
         Path(ov["path"]).unlink(missing_ok=True)
     return output_path
+
+
+STREAMER_SUB_DROP = 215     # «Геймплей-фон»: the speech subtitles' seam = HALF + this: both lines sit on the gameplay half, never on the stream picture
+
+
+def _gameplay_bg(crop: Dict[str, Any], output_path: str, segment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """crop["gameplay_bg"] (the user's gameplay from Discover) -> {"spec", "bg"} for this clip, or None. Never raises: no
+    background = the usual streamer clip and gameplay_bg_status = failed:<code> in the segment."""
+    spec = crop.get("gameplay_bg")
+    if not spec:
+        return None
+    from scripts.shared import gameplay_bg
+    from scripts.shared.crop.smart_crop_adapter import ffmpeg_bin
+    cfg = gameplay_bg.prepare_spec(spec, Path(output_path).parent.parent / "cache", ffmpeg_bin(), segment)
+    if cfg is None and not segment.get("gameplay_bg_status"):
+        segment["gameplay_bg_status"] = "failed:unavailable"
+    return cfg
 
 
 class BlurryLayout(RuntimeError):
@@ -842,6 +907,8 @@ def _unify_layouts(video: str, names: List[str], top: List[Dict[str, Any]], done
     from scripts.shared.crop.stream_templates import normalize_template
     before = Counter(_layout_sig(top[i]) for i in ok)
     chosen = normalize_template((hints.get("crop") or {}).get("layout_template"))
+    if any(top[i].get("gameplay_bg_status") == "ok" for i in ok):
+        chosen = 1                                     # «Геймплей-фон» clips are always template-1 geometry (top half)
     survey = (hints.get("survey") or {}).get("rects") or []
     cam = consensus_cam([top[i] for i in ok], len(ok), survey)
     levels = []
