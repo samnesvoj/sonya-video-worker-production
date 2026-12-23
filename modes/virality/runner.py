@@ -77,8 +77,14 @@ def _trailer(input_video_path: str, enrichment: Dict[str, Any], params: Dict[str
     if not words:
         raise RuntimeError("ASR_FAILED: no word timestamps - the trailer needs the speech of the film")
     from scripts.shared.profiling import stage
+    # the trailer's writer never reads an ad insert, and no shot is taken from one
+    from scripts.shared import ads_guard
+    ads, _ = ads_guard.find(words, editor=True)
+    if ads:
+        clean_words = [w for w in words if not ads_guard.touches(float(w["start"]), float(w["end"]), ads, 0.05)]
+        words = clean_words or words
     with stage("trailer"):
-        res = pipeline.run(input_video_path, words, str(output_dir), str(output_dir.parent / "trailer_work"), params)
+        res = pipeline.run(input_video_path, words, str(output_dir), str(output_dir.parent / "trailer_work"), params, ads=ads)
     meta = res["meta"]
     return {"clips": res["clips"], "mode": "virality", "warnings": enrichment.get("warnings", []),
             "selection": {"selection": "trailer", "count": len(res["clips"]), "version": meta["version"],
@@ -120,6 +126,12 @@ def _select_and_compose(
                              "boundary_status": "fixed", "source": "fixed_segments",
                              **{k: s[k] for k in ("hook", "keywords", "editor_score", "selection_reason") if k in s}})
         sel = {"selection": "fixed_segments", "count": len(selected)}
+        # the moments stay exactly as asked (no ads_guard.clean); only a NEW hook teaser, which may come from anywhere
+        # in the video, must not be an ad
+        from scripts.shared import hooks
+        if hooks.enabled(params):
+            from scripts.shared import ads_guard
+            enrichment["ad_ranges"], _ = ads_guard.find(words, editor=bool((params.get("story") or {}).get("editor")))
         return _compose(input_video_path, enrichment, selected, output_dir, params, sel), sel
 
     # Desktop: whole stories / question + answer, 20–90 s (cut-local-rank-v3)
@@ -142,12 +154,20 @@ def _select_and_compose(
                 story["energy"] = zscores(loudness_per_second(input_video_path, ffmpeg_bin(), cache))
         except Exception as exc:             # ranking still works on words alone; say so
             logger.warning("[virality] audio energy unavailable: %s", exc)
+    # ad / sponsor inserts of the source never become (part of) a clip - scripts/shared/ads_guard
+    from scripts.shared import ads_guard
+    from scripts.shared.profiling import stage
+    with stage("ads"):
+        ads, ads_meta = ads_guard.find(words, editor=bool(story.get("editor")))
+    if ads:
+        story["ads"] = [list(r) for r in ads]
     if story.get("strategy") == "story" and not params.get("promo"):
         from scripts.shared import story_mode
         if story_mode.enabled():
             from scripts.shared.profiling import stage
             with stage("story_select"):
-                return _story_super(input_video_path, enrichment, params, output_dir, words, story, max_clips)
+                return _story_super(input_video_path, enrichment, params, output_dir, words, story, max_clips,
+                                    ads=ads, ads_meta=ads_meta)
     if params.get("promo"):          # advertiser conditions shape WHICH moments are picked
         story["promo"] = params["promo"]
     from scripts.shared.profiling import stage
@@ -163,6 +183,11 @@ def _select_and_compose(
                                                 story=story)
             if top:
                 break
+        if not top and ads and not more:          # nothing outside the ads: never fail over the detector
+            story.pop("ads", None)
+            length_used = _cl.SHORT
+            top, selection = _select_for_length(words, input_video_path, enrichment, params, max_clips, length_used,
+                                                story=story)
     if length_chain[0] != _cl.SHORT:
         selection = dict(selection or {}, clip_length=length_chain[0], clip_length_used=length_used)
         if length_used != length_chain[0]:
@@ -181,6 +206,10 @@ def _select_and_compose(
     with stage("boundaries"):
         selected = refine_segments(top[:max_clips], words,
                                    BoundaryConfig(**_cl.overlay("boundaries", params.get("boundaries"), length_used)))
+    selected = ads_guard.clean(selected, ads, words, keep_one=not more, meta=ads_meta)
+    if ads:
+        enrichment["ad_ranges"] = ads
+    selection = dict(selection or {}, ads=ads_meta)
     return _compose(input_video_path, enrichment, selected, output_dir, params, selection), selection
 
 
@@ -197,10 +226,11 @@ def _select_for_length(words, input_video_path, enrichment, params, max_clips, l
 
 
 def _story_super(input_video_path: str, enrichment: Dict[str, Any], params: Dict[str, Any], output_dir: Path,
-                 words: List[Dict[str, Any]], story: Dict[str, Any], max_clips: int):
+                 words: List[Dict[str, Any]], story: Dict[str, Any], max_clips: int, ads=None, ads_meta=None):
     """Storytelling (scripts/shared/story_mode.py): Gemini finds finished stories on the transcript, every clip is a
     jump-cut story with the hook line as a teaser in front and a hook title on top; no Gemini = the local picks."""
     from scripts.shared import story_mode as sm
+    from scripts.shared import ads_guard
     from scripts.shared import clip_length as _cl
     from scripts.shared import more_clips
     excl = more_clips.exclude_ranges(params) if more_clips.is_more(params) else []
@@ -215,9 +245,15 @@ def _story_super(input_video_path: str, enrichment: Dict[str, Any], params: Dict
         kw = {"min_sec": float(win["min_duration"]), "max_sec": float(win["max_duration"])} if win else {}
         cfg = sm.StoryModeConfig(fps=fps, **kw)
         segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"),
-                                            use_llm=bool(story.get("editor")), exclude=excl)
+                                            use_llm=bool(story.get("editor")), exclude=excl, ads=ads)
         if segs:
             break
+    if not segs and ads and not excl:             # nothing outside the ads: never fail over the detector
+        segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"), use_llm=False)
+    segs = ads_guard.clean(segs, ads, words, keep_one=not excl, meta=ads_meta)
+    if ads:
+        enrichment["ad_ranges"] = ads
+    selection = dict(selection or {}, ads=ads_meta or {"status": "off"})
     if length_chain[0] != _cl.SHORT:
         selection = dict(selection or {}, clip_length=length_chain[0], clip_length_used=length_used)
         if length_used != length_chain[0]:
@@ -332,6 +368,8 @@ def _compose(input_video_path: str, enrichment: Dict[str, Any], selected: List[D
         from scripts.shared.profiling import stage
         with stage("hooks_pick"):
             _attach_teasers(input_video_path, enrichment, selected, params, selection)
+        from scripts.shared import ads_guard
+        ads_guard.drop_teasers(selected, enrichment.get("ad_ranges"))   # a hook may come from anywhere in the video
     elif any(s.get("teaser") for s in selected):
         crop = dict(crop, teaser=True)              # storytelling: the story's own hook line (story_mode)
     from scripts.shared import split_filler

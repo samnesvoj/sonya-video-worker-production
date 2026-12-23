@@ -87,6 +87,12 @@ def run(
         enriched, layout_segments, gemini_viral_moments, active_speaker_segs
     )
 
+    # ad / sponsor inserts never become (part of) a clip - scripts/shared/ads_guard
+    from scripts.shared import ads_guard
+    from scripts.shared.cut_profile import editor_available
+    ads, ads_meta = ads_guard.find(word_timestamps, editor=editor_available())
+    enriched = ads_guard.clean(enriched, ads, word_timestamps, meta=ads_meta)
+
     # ── Select and compose ────────────────────────────────────────────────────
     max_clips = params.get("max_clips", 5)
     top = sorted(enriched, key=lambda s: float(s.get("score", 0)), reverse=True)[:max_clips]
@@ -117,6 +123,7 @@ def run(
         "mode": "stories",
         "warnings": enrichment.get("warnings", []),
         "segments_analyzed": len(enriched),
+        "ads": ads_meta,
     }
 
 

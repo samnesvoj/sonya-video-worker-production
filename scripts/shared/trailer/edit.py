@@ -31,6 +31,20 @@ PAD_CUT = 0.12          # never closer than this to a source cut
 PAD_USED = 0.3
 
 
+def hits(a: float, b: float, banned: Sequence[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    """The banned source range (an ad insert) that [a, b] touches, else None."""
+    return next(((u, v) for u, v in banned if a < v and b > u), None)
+
+
+def nearest_clear(s: float, d: float, lo: float, hi: float, banned: Sequence[Tuple[float, float]]) -> float:
+    """s, or the closest start of a d-long window in [lo, hi] that shows no banned second (s itself if none exists)."""
+    if not hits(s, s + d, banned):
+        return s
+    ok = [c for u, v in banned for c in (u - d, v)
+          if lo - 1e-6 <= c <= hi - d + 1e-6 and not hits(c, c + d, banned)]
+    return min(ok, key=lambda c: abs(c - s), default=s)
+
+
 def q(t: float) -> float:
     return round(round(t * FPS) / FPS, 4)
 
@@ -108,7 +122,7 @@ def src_span(seg: Dict[str, Any], by_id: Dict[int, Dict[str, Any]]) -> Optional[
 
 def choose(sc: Scan, regions: Sequence[Tuple[float, float, float]], d: float, used: List[Tuple[float, float]],
            crop_w: int, avoid_shot: Optional[Tuple[float, float]] = None, step: float = 0.25,
-           first_bonus: float = 0.0) -> Optional[Dict[str, Any]]:
+           first_bonus: float = 0.0, banned: Sequence[Tuple[float, float]] = ()) -> Optional[Dict[str, Any]]:
     """Best cut-free unused window of length d over (lo, hi, bonus) regions."""
     best = None
     seen = set()
@@ -121,6 +135,9 @@ def choose(sc: Scan, regions: Sequence[Tuple[float, float, float]], d: float, us
                 continue
             seen.add(key)
             e = s + d
+            if hits(s, e, banned):
+                s += step
+                continue
             if sc.cuts_in(s - PAD_CUT, e + PAD_CUT):
                 s += step
                 continue
@@ -150,8 +167,10 @@ def shot_of(sc: Scan, t: float) -> Tuple[float, float]:
 
 
 def plan(tl: Dict[str, Any], sc: Scan, by_id: Dict[int, Dict[str, Any]], k_shots: Dict[str, Dict[str, Any]],
-         episode: Tuple[float, float], crop_w: int, hook_t: Optional[float] = None) -> Dict[str, Any]:
-    """Shots covering [0, end_card start) exactly. The end card shows the last shot's last frame (render)."""
+         episode: Tuple[float, float], crop_w: int, hook_t: Optional[float] = None,
+         banned: Sequence[Tuple[float, float]] = ()) -> Dict[str, Any]:
+    """Shots covering [0, end_card start) exactly. The end card shows the last shot's last frame (render).
+    banned: source ranges (ad inserts) no shot may show."""
     a_ep, b_ep = episode
     total = tl["end_card"][0]
     gaps = word_gaps(tl)
@@ -179,13 +198,13 @@ def plan(tl: Dict[str, Any], sc: Scan, by_id: Dict[int, Dict[str, Any]], k_shots
             if si == 0 and hook_t is not None:
                 regions.insert(0, (max(a_ep, hook_t - 6.0), min(b_ep, hook_t + 8.0), 1.4))
             regions.append((a_ep, b_ep, -0.8))
-            best = choose(sc, regions, d, used, crop_w, prev_shot, first_bonus=0.0)
+            best = choose(sc, regions, d, used, crop_w, prev_shot, first_bonus=0.0, banned=banned)
             if best is None:
-                best = choose(sc, [(a_ep, b_ep, -0.8)], d, [], crop_w)
+                best = choose(sc, [(a_ep, b_ep, -0.8)], d, [], crop_w, banned=banned)
                 warns.append(f"S{seg['n']} shot {j + 1}: reused material")
             if best is None:
                 mid = (span[0] + span[1]) / 2 if span else (a_ep + b_ep) / 2
-                s0 = min(max(a_ep, mid - d / 2), b_ep - d)
+                s0 = nearest_clear(min(max(a_ep, mid - d / 2), b_ep - d), d, a_ep, b_ep, banned)
                 best = {"src_start": round(s0, 3), "src_end": round(s0 + d, 3), "score": -9.0, "feat": sc.window(s0, s0 + d),
                         "bonus": -9}
                 warns.append(f"S{seg['n']} shot {j + 1}: no cut-free window")
@@ -218,7 +237,8 @@ def stats(shots: Sequence[Dict[str, Any]], total: float) -> Dict[str, Any]:
             "push_in": sum(1 for s in shots if s["push_in"])}
 
 
-def sub_timeline(tl: Dict[str, Any], keep: Sequence[int], shots: Sequence[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+def sub_timeline(tl: Dict[str, Any], keep: Sequence[int], shots: Sequence[Dict[str, Any]],
+                 banned: Sequence[Tuple[float, float]] = ()) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """A short version: only the segments `keep` (in that order), re-timed back to back, each with ITS shots of the main
     plan shifted (the voice of a segment is the same, so are its shots)."""
     by_n = {s["n"]: s for s in tl["segments"]}
@@ -250,7 +270,12 @@ def sub_timeline(tl: Dict[str, Any], keep: Sequence[int], shots: Sequence[Dict[s
         pieces[-1]["t1"] = round(b_new, 4)
         for p in pieces:
             # the source window follows the screen time (start kept, length = screen length)
-            p["src_end"] = round(p["src_start"] + (p["t1"] - p["t0"]), 3)
+            d = p["t1"] - p["t0"]
+            ad = hits(p["src_start"], p["src_start"] + d, banned)      # a stretched window may run into an insert
+            if ad:
+                before = ad[0] - d
+                p["src_start"] = round(before if before >= 0 and not hits(before, ad[0], banned) else ad[1], 3)
+            p["src_end"] = round(p["src_start"] + d, 3)
         out += pieces
     for i, x in enumerate(out):
         x["i"] = i + 1
