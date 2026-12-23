@@ -34,3 +34,7 @@ CVE-2026-144395
 CVE-2026-144403
 CVE-2026-144404
 CVE-2026-144405
+# pillow 13.0.0 (2026-12-23, new advisory appeared; GHSA-rr9w-vmjp-9cg9): ImageMath integer division/modulo can trigger a hardware exception.
+# The worker never calls PIL.ImageMath (grep over the repo: no uses), and no user-supplied expression reaches Pillow. No fixed version is
+# published yet. Re-check at the next dependency refresh and delete the line when a fix exists.
+CVE-2026-137940

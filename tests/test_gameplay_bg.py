@@ -10,7 +10,8 @@ import pytest
 
 from scripts.shared import gameplay_bg as g
 
-FFMPEG = os.environ.get("SONYA_FFMPEG") or "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+import shutil as _sh
+FFMPEG = os.environ.get("SONYA_FFMPEG") or (_sh.which("ffmpeg") if _sh.which("ffmpeg") else "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
 HAS_LIBASS = Path(FFMPEG).is_file() and "--enable-libass" in subprocess.run(
     [FFMPEG, "-hide_banner", "-buildconf"], capture_output=True, text=True).stdout
 

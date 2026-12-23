@@ -19,7 +19,8 @@ except ImportError:                                  # the real analysis is repl
 from scripts.shared import gameplay_bg as g                                            # noqa: E402
 from scripts.shared.crop import stream_layout as sl                                    # noqa: E402
 
-FFMPEG = os.environ.get("SONYA_FFMPEG") or "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+import shutil as _sh
+FFMPEG = os.environ.get("SONYA_FFMPEG") or (_sh.which("ffmpeg") if _sh.which("ffmpeg") else "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
 HAS_LIBASS = Path(FFMPEG).is_file() and "--enable-libass" in subprocess.run(
     [FFMPEG, "-hide_banner", "-buildconf"], capture_output=True, text=True).stdout
 SPEC = {"url": "https://youtu.be/abc", "title": "Subway Surfers — бесконечный бег", "author": "Gameplay Hub",
