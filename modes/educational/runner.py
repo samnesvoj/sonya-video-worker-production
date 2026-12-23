@@ -73,6 +73,9 @@ def run(
     with stage("select"):
         selection = select_segments(input_video_path, word_timestamps, params, output_dir, enrichment)
     top = selection["segments"]
+    # «≈ длина»: end on a phrase edge, never mid-word / mid-phrase (scripts/shared/clip_length.py)
+    from scripts.shared import clip_length as _cl
+    top = _cl.snap_segments(top, word_timestamps, params)
 
     # ── Build layout-aware crop hints ─────────────────────────────────────────
     # Merge layout strategy into crop_hints so smart_crop_adapter respects it

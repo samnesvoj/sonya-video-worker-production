@@ -151,8 +151,22 @@ def _select_and_compose(
     if params.get("promo"):          # advertiser conditions shape WHICH moments are picked
         story["promo"] = params["promo"]
     from scripts.shared.profiling import stage
+    # «Длина клипов» (≈ N с): a selection attempt with the numbers of the requested length; a video that cannot give
+    # it steps down (≈3 мин → ≈2 мин … → Авто), the clips always come (scripts/shared/clip_length.py)
+    from scripts.shared import clip_length as _cl
+    length_chain = _cl.chain(params)
+    length_used = _cl.SHORT
     with stage("select"):
-        top, selection = select_story_clips(words, max_clips, StoryConfig(**story))
+        for length_try in length_chain:
+            length_used = length_try
+            top, selection = _select_for_length(words, input_video_path, enrichment, params, max_clips, length_try,
+                                                story=story)
+            if top:
+                break
+    if length_chain[0] != _cl.SHORT:
+        selection = dict(selection or {}, clip_length=length_chain[0], clip_length_used=length_used)
+        if length_used != length_chain[0]:
+            selection["clip_length_fallback"] = True
     if more:
         selection["more"] = more_clips.report(params, candidates=int(selection.get("candidates") or 0),
                                               dropped=None, picked=len(top))
@@ -166,8 +180,20 @@ def _select_and_compose(
     from scripts.shared.boundaries import BoundaryConfig, refine_segments
     with stage("boundaries"):
         selected = refine_segments(top[:max_clips], words,
-                                   BoundaryConfig(**(params.get("boundaries") or {})))
+                                   BoundaryConfig(**_cl.overlay("boundaries", params.get("boundaries"), length_used)))
     return _compose(input_video_path, enrichment, selected, output_dir, params, selection), selection
+
+
+def _select_for_length(words, input_video_path, enrichment, params, max_clips, length, story=None):
+    """One selection attempt with the numbers of `length` (scripts/shared/clip_length.py): the story selector when
+    `story` is given (the production recipe), else the candidate selector. Returns (segments, selection meta)."""
+    from scripts.shared import clip_length as _cl
+    if story is not None:
+        from scripts.shared.cut_selection import StoryConfig, select_story_clips
+        return select_story_clips(words, max_clips, StoryConfig(**_cl.overlay("story", story, length)))
+    from scripts.shared.cut_selection import CandidateConfig, select_clips
+    return select_clips(words, max_clips, llm_opt_in=params.get("llm") == "on",
+                        cfg=CandidateConfig(**_cl.overlay("candidates", params.get("candidates"), length)))
 
 
 def _story_super(input_video_path: str, enrichment: Dict[str, Any], params: Dict[str, Any], output_dir: Path,
@@ -175,11 +201,27 @@ def _story_super(input_video_path: str, enrichment: Dict[str, Any], params: Dict
     """Storytelling (scripts/shared/story_mode.py): Gemini finds finished stories on the transcript, every clip is a
     jump-cut story with the hook line as a teaser in front and a hook title on top; no Gemini = the local picks."""
     from scripts.shared import story_mode as sm
-    cfg = sm.StoryModeConfig(fps=_source_fps(input_video_path))
+    from scripts.shared import clip_length as _cl
     from scripts.shared import more_clips
     excl = more_clips.exclude_ranges(params) if more_clips.is_more(params) else []
-    segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"),
-                                        use_llm=bool(story.get("editor")), exclude=excl)
+    fps = _source_fps(input_video_path)
+    # «Длина клипов»: the length changes only the story window (min / max seconds of a story); a video that cannot
+    # give it falls back to «Авто» once (one more Gemini pass at most), the clips always come
+    length_chain = [_cl.requested(params)] + ([_cl.SHORT] if _cl.requested(params) != _cl.SHORT else [])
+    length_used = length_chain[0]
+    for length_try in length_chain:
+        length_used = length_try
+        win = _cl.overlay("story", None, length_try)
+        kw = {"min_sec": float(win["min_duration"]), "max_sec": float(win["max_duration"])} if win else {}
+        cfg = sm.StoryModeConfig(fps=fps, **kw)
+        segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"),
+                                            use_llm=bool(story.get("editor")), exclude=excl)
+        if segs:
+            break
+    if length_chain[0] != _cl.SHORT:
+        selection = dict(selection or {}, clip_length=length_chain[0], clip_length_used=length_used)
+        if length_used != length_chain[0]:
+            selection["clip_length_fallback"] = True
     if excl:
         selection["more"] = more_clips.report(params, candidates=int(selection.get("stories_valid") or 0),
                                               dropped=int(selection.get("more_dropped") or 0), picked=len(segs))

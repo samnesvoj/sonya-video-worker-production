@@ -332,6 +332,11 @@ def analyze(
     from scripts.shared.boundaries import BoundaryConfig, refine_segments
     bcfg = dict(params.get("boundaries") or {})
     bcfg.setdefault("max_duration", 62.0)
+    # «≈ длина»: the same end rule as Вирал (a phrase edge within ±20 %, never mid-word); words of the clip are cut
+    # AFTER this step, so the subtitles follow the final bounds. The 62 s cap above stays.
+    from scripts.shared import clip_length as _cl
+    for _k, _v in _cl.PRESETS[_cl.SHORT]["boundaries"].items():
+        bcfg.setdefault(_k, _v)
     if words:
         refined = refine_segments(segs, words, BoundaryConfig(**bcfg))
     else:
