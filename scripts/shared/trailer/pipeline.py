@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_VERSION = "trailer-prod-v2"
 COLLAGE_SHOTS = 48
+AD_PAD = 1.5            # s kept clear around an ad insert: its picture may start before its first word
 
 
 class TrailerError(RuntimeError):
@@ -57,8 +58,11 @@ def voice_choice(params: Dict[str, Any], hero_gender: str) -> str:
 
 def run(video: str, words: Sequence[Dict[str, Any]], out_dir: str, work_dir: str, params: Optional[Dict[str, Any]] = None,
         *, chat: Optional[Callable[..., Any]] = None, transcribe: Optional[Callable[[str], Dict[str, Any]]] = None,
-        log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+        log: Optional[Callable[[str], None]] = None,
+        ads: Sequence[Sequence[float]] = ()) -> Dict[str, Any]:
+    """ads: ad inserts of the source (scripts/shared/ads_guard) - no frame and no sound of them goes into the cut."""
     params = params or {}
+    banned = [(max(0.0, float(a) - AD_PAD), float(b) + AD_PAD) for a, b in ads]
     log = log or (lambda m: logger.info("[trailer] %s", m))
     t_start = time.time()
     timings: Dict[str, float] = {}
@@ -80,6 +84,8 @@ def run(video: str, words: Sequence[Dict[str, Any]], out_dir: str, work_dir: str
         data = shots_mod.scan(video, a, b, ffmpeg=ffmpeg, cache=str(wd / "scan.json"))
         sc = shots_mod.Scan(data)
         src_shots = shots_mod.source_shots(sc, a, b)
+        # the writer never sees (and so never picks) a shot of an ad insert
+        src_shots = [s for s in src_shots if not edit.hits(s["start"], s["end"], banned)] or src_shots
         chosen = shots_mod.pick_for_collage(src_shots, COLLAGE_SHOTS)
         imgs = shots_mod.collages(video, chosen, ffmpeg=ffmpeg)
         state.update(scan=sc, src_shots=src_shots, k_shots={s["id"]: s for s in chosen})
@@ -122,7 +128,7 @@ def run(video: str, words: Sequence[Dict[str, Any]], out_dir: str, work_dir: str
     hook_t = by_id[hook_sid]["start"] if hook_sid in by_id else None
     tl = edit.timeline(segs, vres["segments"])
     t = time.time()
-    plan = edit.plan(tl, sc, by_id, state["k_shots"], sres["episode"], g["cw"], hook_t)
+    plan = edit.plan(tl, sc, by_id, state["k_shots"], sres["episode"], g["cw"], hook_t, banned=banned)
     from ..cut_profile import encoder_args, encoder_family
     fam = "cpu"
     try:
@@ -148,7 +154,7 @@ def run(video: str, words: Sequence[Dict[str, Any]], out_dir: str, work_dir: str
     n_shorts = int(params.get("trailer_shorts", 2))
     for k, keep in enumerate((scr.get("shorts") or [])[:max(0, n_shorts)]):
         try:
-            sub_tl, sub_shots = edit.sub_timeline(tl, keep, plan["shots"])
+            sub_tl, sub_shots = edit.sub_timeline(tl, keep, plan["shots"], banned)
             dur = sub_tl["total"]
             if not (24.0 <= dur <= 52.0):
                 log(f"short {k + 1}: {dur:.1f} s outside 24–52 s, skipped")

@@ -23,7 +23,9 @@ SECRET_PASSTHROUGH = ("BACKEND_API_URL", "WORKER_SECRET", "S3_ENDPOINT_URL", "S3
                       # and where the worker puts the Gemini token counts for the accountant (scripts/shared/llm_usage.py)
                       "SONYA_YTDLP_MAX_HEIGHT", "SONYA_LONG_SOURCE_SEC", "SONYA_LLM_USAGE_PREFIX",
                       # 2026-11-17: a host whose NVENC does not encode publishes it and takes no job (dispatcher replaces it)
-                      "SONYA_NVENC_MISSING")
+                      "SONYA_NVENC_MISSING",
+                      # 2026-12-23: =off switches the ad guard of every cutting mode off (scripts/shared/ads_guard.py)
+                      "SONYA_ADS_GUARD")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 

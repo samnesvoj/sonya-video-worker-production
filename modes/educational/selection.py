@@ -21,6 +21,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from scripts.shared.ads_guard import touches
 from scripts.shared.boundaries import normalize_words
 from scripts.shared.cut_selection import StoryConfig, build_story_candidates, is_promo, story_score
 
@@ -58,6 +59,8 @@ class EduConfig:
     # «Ещё клипы» (scripts/shared/more_clips.py): [(start, end)] already delivered; fresh_only = no unread fill
     exclude: Optional[List[Tuple[float, float]]] = None
     fresh_only: bool = False
+    # ad inserts (scripts/shared/ads_guard.py): never a clip
+    ads: Optional[List[Tuple[float, float]]] = None
 
 
 def _first_word(text: str) -> str:
@@ -171,8 +174,8 @@ def score_candidates(words_raw: Sequence[Dict[str, Any]], cfg: EduConfig,
     words, _ = normalize_words(words_raw)
     scfg = StoryConfig(min_duration=cfg.min_duration, max_duration=cfg.max_duration, sweet_min=cfg.sweet_min,
                        sweet_max=cfg.sweet_max, skip_intro_sec=cfg.skip_intro_sec, strategy="educational")
-    cands = [c for c in build_story_candidates(words, scfg) if not is_promo(c["text"]) and _opens_cleanly(c["text"])] \
-        if words else []
+    cands = [c for c in build_story_candidates(words, scfg) if not is_promo(c["text"]) and _opens_cleanly(c["text"])
+             and not touches(c["start"], c["end"], cfg.ads)] if words else []
     topics = list((v5_result or {}).get("topic_segments") or [])
     moments = list((v5_result or {}).get("educational_moments") or [])
     for c in cands:

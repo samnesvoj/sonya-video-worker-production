@@ -156,6 +156,23 @@ def test_sub_timeline_keeps_segment_order_and_fills():
     assert sh[0]["t0"] == 0.0 and sh[-1]["t1"] == pytest.approx(sub["end_card"][0], abs=1e-3)
 
 
+def test_no_shot_shows_an_ad_insert():
+    """Frames of a sponsor insert inside the storyline never reach the trailer or its shorts."""
+    segs = [{"n": i, "fn": "rising", "text": "Я пошёл туда снова. Меня там ждали трое.", "src": [i], "shots": ["K1"]}
+            for i in range(1, 7)]
+    tl = edit.timeline(segs, narration.reading(segs)["segments"])
+    sc = _scan()
+    ad = [(30.0, 80.0)]
+    by_id = {i: {"id": i, "start": 10.0 * i, "end": 10.0 * i + 3} for i in range(1, 7)}       # lines 3..6 sit in the ad
+    k = {"K1": {"id": "K1", "start": 40.0, "end": 44.0}}                                       # so does the writer's pick
+    p = edit.plan(tl, sc, by_id, k, (0.0, 120.0), 810, hook_t=50.0, banned=ad)
+    _, short = edit.sub_timeline(tl, [5, 2, 6], p["shots"], ad)
+    for x in p["shots"] + short:
+        assert not edit.hits(x["src_start"], x["src_end"], ad), x
+    assert edit.nearest_clear(29.0, 2.0, 0.0, 120.0, ad) == 28.0
+    assert edit.nearest_clear(75.0, 2.0, 0.0, 120.0, ad) == 80.0
+
+
 # ── worker dispatch ────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_runner_refuses_when_switched_off(monkeypatch, tmp_path):

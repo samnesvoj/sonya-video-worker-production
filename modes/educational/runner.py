@@ -70,12 +70,21 @@ def run(
     # one rouble ledger per job: the editor and every clip's card planner share the per-video limit
     params = {**params, "edu_ledger_path": params.get("edu_ledger_path") or str(output_dir / "edu_llm_ledger.json")}
     from scripts.shared.profiling import stage
+    from scripts.shared import ads_guard
+    with stage("ads"):
+        ads, ads_meta = ads_guard.find(word_timestamps, editor=_llm_on(params))
     with stage("select"):
-        selection = select_segments(input_video_path, word_timestamps, params, output_dir, enrichment)
+        selection = select_segments(input_video_path, word_timestamps, params, output_dir, enrichment, ads=ads)
     top = selection["segments"]
     # «≈ длина»: end on a phrase edge, never mid-word / mid-phrase (scripts/shared/clip_length.py)
     from scripts.shared import clip_length as _cl
     top = _cl.snap_segments(top, word_timestamps, params)
+    # the last word on ads, after every step that moves bounds (and over the fallback segments too)
+    from scripts.shared import more_clips
+    top = ads_guard.clean(top, ads, word_timestamps, keep_one=not more_clips.is_more(params), meta=ads_meta)
+    for k, s in enumerate(top, 1):
+        if "series_index" in s:
+            s["series_index"], s["series_total"] = k, len(top)
 
     # ── Build layout-aware crop hints ─────────────────────────────────────────
     # Merge layout strategy into crop_hints so smart_crop_adapter respects it
@@ -170,6 +179,7 @@ def run(
         "selection_method": selection["method"],
         "template": look["template"],
         "llm": selection.get("llm"),
+        "ads": ads_meta,
         "warnings": enrichment.get("warnings", []),
     }
 
@@ -213,7 +223,7 @@ def _llm_on(params: Dict[str, Any]) -> bool:
 
 
 def select_segments(input_video_path: str, words: List[Dict], params: Dict[str, Any], output_dir: Path,
-                    enrichment: Dict[str, Any]) -> Dict[str, Any]:
+                    enrichment: Dict[str, Any], ads: Optional[List] = None) -> Dict[str, Any]:
     """v5 analysis + edu-select-v4 (+ optional Gemini editor) + exact boundaries on ASR words.
     Never silent: any degradation is written to warnings and to edu_selection.json."""
     import json
@@ -241,6 +251,7 @@ def select_segments(input_video_path: str, words: List[Dict], params: Dict[str, 
         from scripts.shared import more_clips
         excl = more_clips.exclude_ranges(params) if more_clips.is_more(params) else []
         cfg = sl.EduConfig(max_clips=max_clips, editor=_llm_on(params), exclude=excl or None, fresh_only=bool(excl),
+                           ads=ads or None,
                            **{k: v for k, v in edu.items() if k in ("min_duration", "max_duration", "skip_intro_sec")})
         editor_fn = None
         if cfg.editor:
@@ -251,6 +262,9 @@ def select_segments(input_video_path: str, words: List[Dict], params: Dict[str, 
         from scripts.shared.profiling import stage
         with stage("select:editor"):
             segments, meta = sl.select_lesson_clips(words, cfg, v5_result, editor_fn)
+            if not segments and ads and not excl:      # nothing outside the ads: never fail over the detector
+                cfg.ads = None
+                segments, meta = sl.select_lesson_clips(words, cfg, v5_result, editor_fn)
         trace["selection"] = meta
         if meta.get("llm", {}).get("status") not in ("off", "ok"):
             warnings.append(f"educational_editor_{meta['llm'].get('status')}")

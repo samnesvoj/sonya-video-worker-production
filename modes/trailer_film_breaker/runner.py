@@ -70,6 +70,15 @@ def run(
 
     max_clips = params.get("max_clips", 5)
     clip_duration = params.get("clip_duration", 15.0)
+    # ad / sponsor inserts never become (part of) a clip - scripts/shared/ads_guard; checked on the length
+    # that is rendered, before the top is cut, so a clean candidate takes a dropped one's place
+    from scripts.shared import ads_guard
+    from scripts.shared.cut_profile import editor_available
+    ads, _ = ads_guard.find(word_timestamps, editor=editor_available())
+    if ads:
+        segments = [dict(s, duration=min(s.get("duration", clip_duration), clip_duration)) for s in segments]
+        segments = [s for s in segments
+                    if not ads_guard.touches(s["start"], s["start"] + s["duration"], ads)] or segments
     top = sorted(segments, key=lambda s: s.get("score", 0), reverse=True)[:max_clips]
 
     # ── Compose vertical clips ────────────────────────────────────────────────

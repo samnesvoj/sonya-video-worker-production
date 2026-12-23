@@ -306,7 +306,8 @@ def analyze(
     # become (part of) a clip — scripts/shared/stream_ads; Gemini only checks the local candidates
     ads: List[Tuple[float, float]] = []
     ads_meta: Dict[str, Any] = {"status": "off"}
-    if words and _flag("STREAMER_ADS", "true"):
+    from scripts.shared import ads_guard
+    if words and _flag("STREAMER_ADS", "true") and ads_guard.enabled():
         try:
             from scripts.shared import stream_ads
             ads, ads_meta = stream_ads.detect(words, editor=bool(mc["editor"]))
