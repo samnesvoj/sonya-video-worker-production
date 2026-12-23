@@ -298,8 +298,29 @@ def _compose(input_video_path: str, enrichment: Dict[str, Any], selected: List[D
         crop = dict(crop, bottom_filler=_f)
     if params.get("promo"):
         crop = dict(crop, promo=params["promo"])     # overlay drawn with the subtitles
+    gbg_report: Dict[str, Any] = {}
+    gbg = _gameplay_bg(params, output_dir, gbg_report)        # «Геймплей-фон»: None = the usual layout
+    if gbg:
+        crop = dict(crop, gameplay_bg=gbg)
+    elif gbg_report:                                          # asked, but not available: say why on every clip
+        for seg in selected:
+            seg.update(gbg_report)
     return _compose_tracked(input_video_path, selected, output_dir, crop,
                             enrichment.get("word_timestamps") or [])
+
+
+def _gameplay_bg(params: Dict[str, Any], output_dir: Path, report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """settings.gameplay_bg (the user's gameplay from Discover) -> {"spec", "bg"} once per job, or None. Never raises:
+    a failed background = the usual clip + gameplay_bg_status=failed:<code> (scripts/shared/gameplay_bg.py)."""
+    from scripts.shared import gameplay_bg
+    from scripts.shared.crop.smart_crop_adapter import ffmpeg_bin
+    if str(params.get("clipType") or "").lower() not in ("", "viral", "storytelling", "hooks"):
+        return None
+    cfg = gameplay_bg.prepare(params, output_dir.parent / "cache", ffmpeg_bin(), report)
+    if cfg and (params.get("crop") or {}).get("layout") == "game":
+        report["gameplay_bg_status"] = "failed:layout_game"
+        return None
+    return cfg
 
 
 def _clip_analysis(crop: Dict[str, Any], video: str, start: float, dur: float):
@@ -385,9 +406,10 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
     from scripts.shared.subtitles import subtitles_for_clip
     from scripts.shared.cut_profile import FILL_LAYOUT
 
-    from scripts.shared import split_filler
+    from scripts.shared import split_filler, gameplay_bg
     from scripts.shared.crop.smart_crop_adapter import ffmpeg_bin
     import os
+    gbg = crop.get("gameplay_bg")                      # {"spec", "bg"}: «Геймплей-фон» (wins over bottom_filler)
     filler = crop.get("bottom_filler")
     fit = crop.get("layout") in ("fit", "blur")
     per_clip = crop.get("analysis") == "per_clip" and not fit
@@ -398,6 +420,23 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
     from scripts.shared.profiling import stage
 
     def piece(seg: Dict[str, Any], out: str, start: float, dur: float) -> str:
+        """With «Геймплей-фон»: the gameplay layout; if it cannot be rendered, the SAME clip the usual way (status in seg)."""
+        if gbg:
+            try:
+                return _piece(seg, out, start, dur, {"mode": "gameplay_bg", "top_h": gameplay_bg.HALF})
+            except Exception as exc:                      # noqa: BLE001 - never lose the clip because of the background
+                logger.warning("[virality] gameplay background failed for %s: %s", Path(out).name, str(exc)[:200])
+                st = str(seg.get("gameplay_bg_status") or "")
+                seg["gameplay_bg_status"] = st if st.startswith("failed:") else "failed:render"
+                for k in ("gameplay_bg", "gameplay_bg_top", "subtitle_path", "subtitle_status", "subtitle_burn"):
+                    seg.pop(k, None)
+                try:
+                    Path(out).with_suffix(".top.mp4").unlink()        # the half-made top of the failed try
+                except OSError:
+                    pass
+        return _piece(seg, out, start, dur, filler)
+
+    def _piece(seg: Dict[str, Any], out: str, start: float, dur: float, filler: Optional[Dict[str, Any]]) -> str:
         """Analysis → track → subtitles → render of one interval into ``out`` (a clip, or a clip's hook); the crop /
         subtitle / encoder report goes into ``seg``. Raises when the render fails. ``seg["pieces"]`` (storytelling):
         only those source pieces play, back to back (jump cuts; render_pieces). ``seg["title_top"]``: a title on top
@@ -406,6 +445,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
         cuts = [(float(a), float(d)) for a, d in seg.get("pieces") or []]
         zones: List[List[float]] = []
         cache = crop.get("cache")
+        clip_an = None
         if fit:
             track = fit_track(W, H, dur, "blur" if crop.get("layout") == "blur" else "black")
         elif per_clip:
@@ -448,6 +488,10 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                     "crop_fallback_reason": track["fallback_reason"], "crop_detector": track["detector"],
                     "crop_cache": cache, "source_width": W, "source_height": H,
                     "output_aspect": "9:16", "crop_keyframes": track["keyframes"]})
+        if filler and filler.get("mode") == "gameplay_bg":      # the speaker's half is 1080x960: 9:8 around the face
+            track = gameplay_bg.top_track(track, W, H, gameplay_bg.face_center_y(clip_an if per_clip else analysis, start, dur))
+            zones = []                                          # text zones of the 9:16 frame mean nothing here
+            seg["gameplay_bg_top"] = "wrap" if track.get("gbg_wrap") else "fit" if track.get("layout") == "fit" else "9x8"
         sub_path = None
         title = seg.get("title_top") or (seg.get("hook") if subs.get("hook", False) else None)
         if cuts:                                   # subtitles live on the cut timeline
@@ -479,9 +523,20 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                 seg["audio_gain_db"] = clip_gain(ffmpeg_bin(), input_video_path, start, dur)
         gain = seg["audio_gain_db"]
         with stage("clip:render"):
-            return _render_piece(seg, out, start, dur, cuts, track, sub_path, gain)
+            return _render_piece(seg, out, start, dur, cuts, track, sub_path, gain, filler)
 
-    def _render_piece(seg, out, start, dur, cuts, track, sub_path, gain) -> str:
+    def _stack(top: str, out: str, filler, seg, sub_path, start: float) -> bool:
+        """The finished top half (+ speech subtitles) over the bottom half: «Геймплей-фон» or the library filler."""
+        if filler.get("mode") == "gameplay_bg":
+            ok = gameplay_bg.apply(top, out, gbg["bg"], gbg["spec"], seed=f"{gbg['spec']['url']}:{start}",
+                                   ass=sub_path, work_dir=output_dir.parent / "gbg_tmp", ffmpeg=ffmpeg_bin(), report=seg)
+            if not ok:
+                raise RuntimeError("gameplay_bg compose failed: " + str(seg.get("gameplay_bg_status")))
+            return True
+        return split_filler.apply(top, out, filler, seed=f"{input_video_path}:{start}", ass=sub_path, report=seg,
+                                  ffmpeg=ffmpeg_bin())
+
+    def _render_piece(seg, out, start, dur, cuts, track, sub_path, gain, filler) -> str:
         if cuts:
             from scripts.shared.crop.smart_crop_adapter import render_pieces
             fps = float(seg.get("fps") or 30.0)
@@ -489,8 +544,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
             render_pieces(input_video_path, target, cuts, track, start, fps=fps, subtitle_path=None if filler else sub_path,
                           report=seg, audio_gain_db=gain)
             if filler:
-                if split_filler.apply(target, out, filler, seed=f"{input_video_path}:{start}", ass=sub_path, report=seg,
-                                      ffmpeg=ffmpeg_bin()):
+                if _stack(target, out, filler, seg, sub_path, start):
                     os.remove(target)
                 else:
                     os.replace(target, out)
@@ -499,8 +553,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
             tmp = str(Path(out).with_suffix(".top.mp4"))
             render_tracked(input_video_path, tmp, start, dur, track, subtitle_path=None, report=seg, audio_gain_db=gain,
                            freeze_edges=True)
-            if split_filler.apply(tmp, out, filler, seed=f"{input_video_path}:{start}", ass=sub_path, report=seg,
-                                  ffmpeg=ffmpeg_bin()):
+            if _stack(tmp, out, filler, seg, sub_path, start):
                 os.remove(tmp)
             else:
                 os.replace(tmp, out)
@@ -571,6 +624,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
         results = list(pool.map(lambda a: one(*a), enumerate(selected)))
     import shutil
     shutil.rmtree(output_dir.parent / "hooks_tmp", ignore_errors=True)
+    shutil.rmtree(output_dir.parent / "gbg_tmp", ignore_errors=True)
     output_paths: List[str] = [r for r in results if r]
     names = [str(output_dir / f"viral_clip_{i+1:02d}.mp4") for i in range(len(selected))]
     write_selected_segments(str(output_dir), "virality", selected,

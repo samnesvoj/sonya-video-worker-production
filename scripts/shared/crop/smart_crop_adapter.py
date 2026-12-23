@@ -820,7 +820,7 @@ def full_game_graph(track: Dict[str, Any]) -> str:
     parts = [f"split=3[fa][fb][fc]",
              f"[fa]crop={cw_}:{ch_}:{cx}:{cy},{','.join(polish)},setsar=1[camf]",
              # backdrop: the whole frame, blurred and dimmed (a small webcam blown up 5x as a backdrop looked odd)
-             f"[fb]scale=-2:{top_h},crop={OUTPUT_WIDTH}:{top_h},gblur=sigma=30,eq=brightness=-0.2:saturation=0.75,"
+             f"[fb]scale={OUTPUT_WIDTH}:{top_h}:force_original_aspect_ratio=increase,crop={OUTPUT_WIDTH}:{top_h},gblur=sigma=30,eq=brightness=-0.2:saturation=0.75,"
              f"setsar=1[cbg]",
              f"[cbg][camf]overlay={px}:{py}[top]"]
     g = f"[fc]crop={gw}:{gh}:{gx}:{gy}"
@@ -880,18 +880,21 @@ def track_graph(track: Dict[str, Any]) -> str:
               f"[gg]crop={gw}:{gh}:{gx}:{gy},scale={OUTPUT_WIDTH}:960:flags=lanczos,setsar=1[gbot];"
               f"[gtop][gbot]vstack=inputs=2,drawbox=x=0:y=957:w=iw:h=6:color=black:t=fill")
     elif track.get("layout") == "fit" and track.get("background") == "blur":
+        oh = track.get("out_h", OUTPUT_HEIGHT)           # out_h: «Геймплей-фон» speaker half (1080x960)
         vf = (f"split=2[bg0][fg0];"
-              f"[bg0]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=increase,"
-              f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},gblur=sigma=28,eq=brightness=-0.12:saturation=0.85[bg];"
-              f"[fg0]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
+              f"[bg0]scale={OUTPUT_WIDTH}:{oh}:force_original_aspect_ratio=increase,"
+              f"crop={OUTPUT_WIDTH}:{oh},gblur=sigma=28,eq=brightness=-0.12:saturation=0.85[bg];"
+              f"[fg0]scale={OUTPUT_WIDTH}:{oh}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
     elif track.get("layout") == "fit":
-        vf = (f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos,"
-              f"pad={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+        oh = track.get("out_h", OUTPUT_HEIGHT)
+        vf = (f"scale={OUTPUT_WIDTH}:{oh}:force_original_aspect_ratio=decrease:flags=lanczos,"
+              f"pad={OUTPUT_WIDTH}:{oh}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
     else:
         x = x_expression(track["keyframes"]).replace(",", r"\,")
+        # out_h: «Геймплей-фон» speaker half (9:8 window -> 1080x960, scripts/shared/gameplay_bg.py); default = the full frame
         vf = (f"crop=w={track['crop_w']}:h={track['crop_h']}:x='{x}':y={track['y']},"
-              f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=lanczos,setsar=1")
+              f"scale={OUTPUT_WIDTH}:{track.get('out_h', OUTPUT_HEIGHT)}:flags=lanczos,setsar=1")
     cu = track.get("closeup")
     if cu:
         ex = lambda k: x_expression(k).replace(",", r"\,")          # noqa: E731
@@ -922,6 +925,13 @@ def track_graph(track: Dict[str, Any]) -> str:
         if track.get("caption_blur"):
             from .crop_v5 import caption_blur_graph
             vf = caption_blur_graph(track["caption_blur"]) + "," + vf
+    if track.get("gbg_wrap"):
+        # «Геймплей-фон», a layout the 9:8 window cannot follow: the whole 9:16 picture, scaled to the half's height, on a
+        # blurred copy of itself -> 1080x960 (nothing is cut)
+        h = 960
+        vf = (f"{vf},split=2[wa][wb];[wa]scale={OUTPUT_WIDTH}:{h}:force_original_aspect_ratio=increase,"
+              f"crop={OUTPUT_WIDTH}:{h},gblur=sigma=28,eq=brightness=-0.12:saturation=0.85[wbg];"
+              f"[wb]scale=-2:{h}:flags=lanczos[wfg];[wbg][wfg]overlay=(W-w)/2:0,setsar=1")
     return vf
 
 
