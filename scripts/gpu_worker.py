@@ -1114,12 +1114,17 @@ def process_job(job: dict, worker_id: str) -> None:
                 # handling needed past this point for a compose job.
                 from modes.streamer.runner import compose_one as _streamer_compose_one
                 out_path = str(output_dir / "clip.mp4")
+                segment = dict(params.get("streamer_segment") or {})
                 _streamer_compose_one(
                     input_video_path=str(input_path),
                     output_path=out_path,
-                    segment=params.get("streamer_segment") or {},
+                    segment=segment,
                     crop_hints=params.get("streamer_crop_hints"),
                 )
+                if segment.get("gameplay_bg_status"):    # «Геймплей-фон»: the API reads the «Фон: …» source from this file
+                    from scripts.shared.mode_output import write_selected_segments
+                    write_selected_segments(str(output_dir), "streamer",
+                                            [{k: v for k, v in segment.items() if k not in ("words", "loud")}], [out_path])
                 result = {"clips": [out_path], "mode": "streamer", "warnings": []}
             elif mode == "sonya_gen":
                 runner = get_runner(mode)

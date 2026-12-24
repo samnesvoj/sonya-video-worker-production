@@ -12,6 +12,7 @@ level), so they're monkeypatched on modes.streamer.runner itself — a
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -148,6 +149,44 @@ def test_compose_phase_calls_compose_one_and_completes_normally(monkeypatch, tmp
     assert seen_call["crop_hints"] == {"anchor": "left"}
     assert completed["job_id"] == "job-1"
     assert completed["clip_count"] == 1  # exactly one .mp4 -> classified "output"
+
+
+@pytest.mark.parametrize("status", ["ok", "failed:unavailable", None])
+def test_compose_phase_keeps_the_gameplay_source_report(monkeypatch, status):
+    """«Геймплей-фон» in a batch clip: the API builds the «Фон: …» line from selected_segments.json."""
+    _quiet_worker(monkeypatch)
+    spec = {"url": "https://youtu.be/abc", "title": "Run", "author": "Ch", "platform": "YouTube"}
+
+    def _fake_compose_one(input_video_path, output_path, segment, crop_hints=None):
+        if status:
+            segment["gameplay_bg_status"] = status
+        if status == "ok":
+            segment["gameplay_bg"] = spec
+        segment["words"] = [{"w": "secret"}]
+        Path(output_path).write_bytes(b"\x00" * 32)
+        return output_path
+
+    monkeypatch.setattr(streamer_runner, "compose_one", _fake_compose_one)
+    monkeypatch.setattr(gpu_worker, "build_output_key",
+                        lambda user_id, job_id, mode, filename: f"users/{user_id}/jobs/{job_id}/{mode}/output/{filename}")
+    uploaded = {}
+    monkeypatch.setattr(gpu_worker, "upload_file",
+                        lambda local_path, s3_key, content_type=None: uploaded.update({s3_key.rsplit("/", 1)[-1]: Path(local_path).read_bytes()}))
+    monkeypatch.setattr(gpu_worker, "_do_add_file", lambda **kw: None)
+    completed = {}
+    monkeypatch.setattr(gpu_worker, "_do_complete_job", lambda **kw: completed.update(kw))
+
+    gpu_worker.process_job(_job(params={"streamer_phase": "compose", "streamer_batch_id": "batch-1",
+                                        "streamer_segment": {"start_sec": 12.0, "duration_sec": 8.0}}), "worker-1")
+
+    assert completed["clip_count"] == 1
+    assert completed["s3_output_key"].endswith("clip.mp4")
+    if status is None:                                   # no background asked for: exactly the old upload set
+        assert "selected_segments.json" not in uploaded
+        return
+    seg = json.loads(uploaded["selected_segments.json"])["segments"][0]
+    assert seg["file"] == "clip.mp4" and seg["gameplay_bg_status"] == status and "words" not in seg
+    assert seg.get("gameplay_bg") == (spec if status == "ok" else None)
 
 
 # ── unaffected: a plain streamer job with no batch behind it ───────────
