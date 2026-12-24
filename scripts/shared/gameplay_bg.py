@@ -285,6 +285,9 @@ def _fetch(spec: Mapping[str, Any], cache_dir: Path, ffmpeg: str, *, download=No
         raise GameplayBgError("too_long", f"{int(pr['duration'])}s")
     _move(src, mp4)
     meta = {**pr, "title": names.get("title", ""), "author": names.get("author", "")}
+    box = content_box(ffmpeg, str(mp4), 0.0, pr["duration"], pr["width"], pr["height"])
+    if box != (0, 0, pr["width"], pr["height"]):          # e.g. a vertical runner inside a 16:9 upload
+        meta["box"] = list(box)
     meta_f.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     return dict(meta, path=str(mp4))
 
@@ -471,10 +474,12 @@ def _ass_filter(path: str, fontsdir: str) -> str:
 
 def build_cmd(ffmpeg: str, top_clip: str, bg: str, out: str, need: float, plan: Mapping[str, float],
               ass: Optional[str], cap_ass: Optional[str], fontsdir: str, enc: Optional[List[str]] = None,
-              glass_mask: Optional[str] = None, top_h: int = HALF) -> List[str]:
+              glass_mask: Optional[str] = None, top_h: int = HALF,
+              bg_box: Optional[List[int]] = None) -> List[str]:
     pre = ["-stream_loop", str(int(plan["loops"]))] if plan.get("loops") else []
     bot = H - int(top_h)
-    g = (f"[1:v]scale={W}:{bot}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{bot},setsar=1,fps=30[b];"
+    bars = "crop={2}:{3}:{0}:{1},".format(*bg_box) if bg_box else ""      # black bars baked into the gameplay
+    g = (f"[1:v]{bars}scale={W}:{bot}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{bot},setsar=1,fps=30[b];"
          f"[0:v]setsar=1,fps=30[t];[t][b]vstack=inputs=2[v0]")
     tail = "[v0]"
     if glass_mask and ass:
@@ -521,7 +526,7 @@ def apply(top_clip: str, out: str, bg: Mapping[str, Any], spec: Mapping[str, Any
             glass.write_text(glass_mask_ass(json.loads(gj.read_text(encoding="utf-8"))), encoding="utf-8")
     cwd = str(Path(ass).parent) if ass else None
     cmd = build_cmd(ffmpeg, top_clip, str(bg["path"]), out, need, plan, str(Path(ass).resolve()) if ass else None, cap,
-                    str(FONTS_DIR), enc, glass.name if glass else None, top_h=top_h)
+                    str(FONTS_DIR), enc, glass.name if glass else None, top_h=top_h, bg_box=bg.get("box"))
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=max(300, int(need * 12)))
     except subprocess.TimeoutExpired:
