@@ -662,7 +662,7 @@ def compose_one(
             centered = split_filler.seam_intervals(out_dur, filler["top_h"])
         elif game:                                       # full-game layout: right above the game; old one: the seam
             centered = [[0.0, round(out_dur, 3), track["seam_y"]]] if track.get("seam_y") else [[0.0, round(out_dur, 3)]]
-        if not game and not filler:
+        if not game and not filler and not gbg:
             t2 = track if not crop.get("jump_cuts", True) else None
             centered = (((t2 or {}).get("split") or {}).get("intervals") or (t2 or {}).get("seam")) if t2 else None
         hook = (segment.get("hook") or None) if crop.get("hook_title", True) and not com else None
