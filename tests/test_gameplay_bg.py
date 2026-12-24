@@ -101,51 +101,85 @@ def test_caption_ass_cannot_inject():
     assert sum(l.startswith("Dialogue") for l in ass.splitlines()) == 1 and "\\fs200" not in ass
 
 
-# ── the speaker's half ──────────────────────────────────────────────────────────────────────────────
+# ── the top window follows the source ───────────────────────────────────────────────────────────────
 def _plain(W=1920, H=1080, x=600):
     cw, ch = 606, 1080
-    return {"crop_w": cw, "crop_h": ch, "y": 0, "keyframes": [[0.0, x], [5.0, x + 200]], "crop_version": 1}
+    return {"crop_w": cw, "crop_h": ch, "y": 0, "keyframes": [[0.0, x], [5.0, x]], "crop_version": 1,
+            "crop_status": "tracked", "fallback_reason": None, "detector": "t"}
 
 
-def test_top_track_landscape_is_9x8_same_path():
-    t = g.top_track(_plain(), 1920, 1080)
-    assert (t["crop_w"], t["crop_h"], t["out_h"]) == (1206, 1072, 960) and t["crop_w"] * 8 == t["crop_h"] * 9
-    assert t["y"] == 4 and not t.get("gbg_wrap")      # 8 px of slack: centred
-    # window centre = the original 9:16 window centre (face stays where the tracker put it)
-    assert t["keyframes"][0][1] + 603 == pytest.approx(600 + 303, abs=2)
-    assert all(0 <= x <= 1920 - 1206 and x % 2 == 0 for _, x in t["keyframes"])
+def _an(*faces, start=None, n=20):
+    meta = {} if start is None else {"start": start}
+    return {"meta": meta, "samples": [{"t": i / 4, "faces": [list(f) for f in faces]} for i in range(n)]}
 
 
-def test_top_track_portrait_needs_face_else_wrap():
-    tr = dict(_plain(), crop_w=1080, crop_h=1920)
-    assert g.top_track(tr, 1080, 1920)["gbg_wrap"] is True                  # no face y: nothing is cut, whole picture
-    t = g.top_track(tr, 1080, 1920, face_y=500.0)
-    assert not t.get("gbg_wrap") and t["crop_h"] == 960 and 0 <= t["y"] <= 960
-    assert t["y"] <= 500 - 0.3 * 960 + 2 and t["y"] + 960 >= 500 + 100        # face (y=500) is inside the window
+HEAD = [760, 250, 280, 360, 0.95]                      # inside the tracker's window 600..1206
 
 
-@pytest.mark.parametrize("extra", [{"layout": "game"}, {"closeup": {"x": []}}, {"split": {"x": 1}},
-                                   {"caption_blur": {"x": 1}}, {"tpl": 2}])
-def test_top_track_exotic_layouts_wrap(extra):
-    assert g.top_track(dict(_plain(), **extra), 1920, 1080)["gbg_wrap"] is True
+def test_one_speaker_in_a_wide_source_gets_a_window_without_zoom():
+    t = g.top_track(_plain(), 1920, 1080, _an(HEAD, start=30.0), 30.0, 5.0)     # per-clip analysis: clip time
+    assert t["gbg_top"] == "speaker" and t["out_h"] == g.WINDOW_H and t["crop_h"] == 1080 and t["crop_w"] == 1166
+    x = t["keyframes"][0][1]
+    assert x <= HEAD[0] and x + 1166 >= HEAD[0] + HEAD[2]
+
+
+@pytest.mark.parametrize("an", [
+    None,                                                                   # no analysis
+    _an(),                                                                  # nobody (a game, a screen)
+    _an([300, 300, 150, 190, 0.95], [1400, 300, 150, 190, 0.95]),           # two people, a wide shot
+    _an([1500, 60, 90, 110, 0.95]),                                         # a small webcam face
+    _an([20, 300, 280, 360, 0.95]),                                         # the face would leave the window
+])
+def test_everything_else_wide_is_shown_whole(an):
+    t = g.top_track(_plain(), 1920, 1080, an, 0.0, 5.0)
+    assert t["gbg_top"] == "whole" and t["layout"] == "fit" and t["out_h"] == 608 and not t["keyframes"]
+
+
+@pytest.mark.parametrize("extra", [{"split": {"x": 1}}, {"closeup": {"x": []}}, {"caption_blur": [[0, 1]]}])
+def test_exotic_tracks_of_a_wide_two_shot_are_never_squeezed_into_a_column(extra):
+    t = g.top_track(dict(_plain(), **extra), 1920, 1080, None, 0.0, 5.0)
+    assert t["out_h"] == 608 and not {"split", "closeup", "caption_blur"} & set(t)
+
+
+def test_vertical_source_is_tall_and_keeps_the_face():
+    face = [300, 500, 400, 500, 0.95]
+    t = g.top_track(dict(_plain(), crop_w=1080, crop_h=1920), 1080, 1920, _an(face), 0.0, 5.0)
+    assert t["gbg_top"] == "tall" and (t["crop_w"], t["crop_h"], t["out_h"]) == (1080, 1152, 1152)
+    assert t["y"] <= 500 - 0.3 * 500 and t["y"] + 1152 >= 500 + 500
+    none = g.top_track(dict(_plain(), crop_w=1080, crop_h=1920), 1080, 1920, None, 0.0, 5.0)
+    assert none["gbg_top"] == "wrap" and none["out_h"] == 1152             # nothing is cut
+
+
+def test_square_source_is_whole():
+    t = g.top_track(_plain(), 1000, 1000, None, 0.0, 5.0)
+    assert t["out_h"] == 1080 and t["gbg_top"] == "whole"
 
 
 def test_track_graph_heights():
     from scripts.shared.crop.smart_crop_adapter import track_graph
-    assert "scale=1080:960" in track_graph(g.top_track(_plain(), 1920, 1080))
+    assert "scale=1080:1000" in track_graph(g.top_track(_plain(), 1920, 1080, _an(HEAD), 0.0, 5.0))
     assert "scale=1080:1920" in track_graph(_plain())                       # the usual layout is unchanged
-    fit = track_graph(g.top_track(dict(_plain(), layout="fit", background="blur"), 1920, 1080))
-    assert "1080:960" in fit and "1080:1920" not in fit                      # «fit» = the whole frame inside the half
-    assert "1080:1920" in track_graph(dict(_plain(), layout="fit", background="blur"))
-    wrap = track_graph(dict(_plain(), gbg_wrap=True))
-    assert "overlay=(W-w)/2:0" in wrap and ":960" in wrap
+    whole = track_graph(g.top_track(_plain(), 1920, 1080))
+    assert "1080:608" in whole and "1080:1920" not in whole
+    boxed = track_graph(g.top_track(_plain(), 1920, 1080, box=(0, 140, 1920, 800)))
+    assert boxed.startswith("crop=1920:800:0:140,") and "1080:450" in boxed
 
 
-def test_face_center_y():
-    an = {"samples": [{"t": 1.0, "faces": [[10, 100, 50, 80]]}, {"t": 2.0, "faces": [[10, 120, 50, 80]]},
-                      {"t": 99.0, "faces": [[0, 0, 1, 1]]}, {"t": 3.0, "faces": []}]}
-    assert g.face_center_y(an, 0.0, 5.0) == 160.0 and g.face_center_y(an, 50.0, 1.0) is None
-    assert g.face_center_y(None, 0, 1) is None
+def test_face_samples_time_base():
+    per_clip = g.face_samples(_an(HEAD, start=100.0), 100.0, 5.0)
+    whole_source = g.face_samples({"meta": {}, "samples": [{"t": 101.0, "faces": [HEAD]}, {"t": 2.0, "faces": []}]}, 100.0, 5.0)
+    assert len(per_clip) == 20 and per_clip[0][0] == 0.0 and whole_source == [(1.0, [HEAD])]
+
+
+@pytest.mark.skipif(not HAS_LIBASS, reason="needs ffmpeg")
+def test_content_box_finds_baked_in_bars_only(tmp_path):
+    p = tmp_path / "bars.mp4"
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "4", "-vf",
+                    "crop=640:272,pad=640:360:0:44:black", "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p", str(p)], check=True)
+    x, y, w, h = g.content_box(FFMPEG, str(p), 0.0, 4.0, 640, 360)
+    assert (x, w) == (0, 640) and 42 <= y <= 46 and 268 <= h <= 276
+    _make_bg(tmp_path / "full.mp4", 3, "640x360")
+    assert g.content_box(FFMPEG, str(tmp_path / "full.mp4"), 0.0, 3.0, 640, 360) == (0, 0, 640, 360)
 
 
 def test_section_plan_long_videos():
@@ -156,7 +190,7 @@ def test_section_plan_long_videos():
     s = g.section_plan(1000, "u")
     assert 0 <= s[0] <= 1000 - g.SECTION_S
     with pytest.raises(g.GameplayBgError) as e:
-        g.section_plan(5 * 3600, "u")
+        g.section_plan(13 * 3600, "u")
     assert e.value.code == "too_long"
 
 
@@ -277,7 +311,7 @@ def test_real_render(tmp_path, monkeypatch, with_cuts):
     v = [s for s in pr["streams"] if s["codec_type"] == "video"][0]
     assert (v["width"], v["height"]) == (1080, 1920) and sum(s["codec_type"] == "audio" for s in pr["streams"]) == 1
     assert float(pr["format"]["duration"]) == pytest.approx(seg["duration"], abs=0.3)
-    assert seg["gameplay_bg_status"] == "ok" and seg["gameplay_bg_top"] == "9x8"
+    assert seg["gameplay_bg_status"] == "ok" and seg["gameplay_bg_top"] == "speaker"
     gb = seg["gameplay_bg"]
     assert gb["url"] == "https://youtu.be/abc" and gb["platform"] == "YouTube" and gb["caption"] is True
     assert gb["title"].startswith("Subway") and isinstance(gb["start_s"], float)

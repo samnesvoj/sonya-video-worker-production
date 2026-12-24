@@ -580,9 +580,10 @@ def compose_one(
         if track.get("layout") == "game":
             track["template"] = 1
         else:
-            track = gameplay_bg.top_track(track, W, H, gameplay_bg.face_center_y(clip_an, start, dur))
-        segment["gameplay_bg_top"] = ("game" if track.get("layout") == "game" else "wrap" if track.get("gbg_wrap")
-                                      else "fit" if track.get("layout") == "fit" else "9x8")
+            from scripts.shared.crop.smart_crop_adapter import ffmpeg_bin
+            box = gameplay_bg.content_box(ffmpeg_bin(), input_video_path, start, dur, W, H)
+            track = gameplay_bg.top_track(track, W, H, clip_an, start, dur, box)
+        segment["gameplay_bg_top"] = "game" if track.get("layout") == "game" else track["gbg_top"]
     elif not filler:
         track = apply_template(track, crop.get("layout_template"), nick=crop.get("streamer_name"))
     segment["layout_template"] = track.get("template")
@@ -655,7 +656,8 @@ def compose_one(
         game = track.get("layout") == "game"
         centered = None
         if gbg:                                        # captions just under the seam, on the gameplay (never on the face / the game)
-            centered = split_filler.seam_intervals(out_dur, gameplay_bg.HALF + STREAMER_SUB_DROP)
+            centered = split_filler.seam_intervals(out_dur, gameplay_bg.HALF + STREAMER_SUB_DROP if game else
+                                                   track["out_h"] + gameplay_bg.SUB_DROP)
         elif filler:                                   # captions on the seam between the face and the filler
             centered = split_filler.seam_intervals(out_dur, filler["top_h"])
         elif game:                                       # full-game layout: right above the game; old one: the seam
@@ -666,7 +668,8 @@ def compose_one(
         hook = (segment.get("hook") or None) if crop.get("hook_title", True) and not com else None
         sm = subtitles_for_clip(words_out, 0.0, out_dur, ass, centered=centered, avoid=zones,
                                 preset=subs.get("style"), keywords=segment.get("keywords"), hook=hook,
-                                font=subs.get("font"), hook_top=70 if game else None)
+                                font=subs.get("font"),
+                                hook_top=70 if game else track["out_h"] + gameplay_bg.TITLE_DROP if gbg else None)
         burn = sm.get("subtitle_status") == "ok" and bool(subs.get("burn_supported"))
         segment["subtitle_status"] = sm.get("subtitle_status")
         segment["subtitle_burn"] = "burned" if burn else "none"
@@ -674,6 +677,9 @@ def compose_one(
         sub_path = str(ass) if burn else None
     overlays, vfx = (_comment_overlays(segment, com, pieces, out_dur, glitch_at, track, output_path)
                      if com else ([], None))
+    if gbg and overlays:                               # the comment card stays inside the top window, not below its edge
+        low = int(track.get("out_h", gameplay_bg.HALF)) - segment["comment_card"]["h"] - 10
+        overlays[0]["y"] = max(0, min(overlays[0]["y"], low))
     from scripts.shared.crop.smart_crop_adapter import render_pieces, ffmpeg_bin
     if gbg:
         tmp = str(Path(output_path).with_suffix(".top.mp4"))
@@ -862,6 +868,8 @@ def _hints_with(hints: Dict[str, Any], **crop: Any) -> Dict[str, Any]:
 
 def _layout_sig(seg: Dict[str, Any]) -> Tuple[Any, Any]:
     """What the clip looks like: (crop layout, template) — e.g. ("game", 4), ("game", 1), ("person", None)."""
+    if seg.get("gameplay_bg_status") == "ok" and seg.get("crop_layout") != "game":
+        return "person", None      # «Геймплей-фон»: the whole frame / a speaker window are one look that follows the source
     return seg.get("crop_layout"), seg.get("layout_template")
 
 
