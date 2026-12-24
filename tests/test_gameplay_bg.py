@@ -310,3 +310,18 @@ def test_compose_failure_falls_back_to_normal_clip(tmp_path, monkeypatch):
                                     "-show_entries", "stream=width,height", "-of", "json", paths[0]],
                                    capture_output=True, text=True).stdout)
     assert (pr["streams"][0]["width"], pr["streams"][0]["height"]) == (1080, 1920)
+
+
+@pytest.mark.parametrize("spec_title,want", [("", "Фон: From Download · Loader, YouTube"), ("Picked", "Фон: Picked · Loader, YouTube")])
+def test_pasted_link_caption_takes_the_name_the_download_found(tmp_path, monkeypatch, spec_title, want):
+    from scripts.shared import gameplay_bg as gb
+    seen = []
+    monkeypatch.setattr(gb, "_probe", lambda *a: {"duration": 5.0, "width": 1080, "height": 960})
+    monkeypatch.setattr(gb, "segment_plan", lambda *a: {"ss": 0.0, "loop": 0})
+    monkeypatch.setattr(gb, "caption_ass", lambda spec, need: seen.append(gb.caption_text(spec)) or "")
+    monkeypatch.setattr(gb, "build_cmd", lambda *a, **k: ["false"])
+    spec = gb.normalize({"url": "https://youtu.be/abc", "title": spec_title})
+    gb.apply(str(tmp_path / "top.mp4"), str(tmp_path / "out.mp4"),
+             {"path": "bg.mp4", "duration": 60.0, "title": "From Download", "author": "Loader"}, spec,
+             seed=1, ass=None, work_dir=tmp_path, ffmpeg="ffmpeg", report={})
+    assert seen == [want]

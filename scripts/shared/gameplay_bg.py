@@ -398,7 +398,9 @@ def apply(top_clip: str, out: str, bg: Mapping[str, Any], spec: Mapping[str, Any
     cap = None
     if spec.get("caption", True):
         cap = str(work_dir / (Path(out).stem + "_gbgcap.ass"))
-        Path(cap).write_text(caption_ass(spec, need), encoding="utf-8")
+        named = dict(spec, title=spec.get("title") or bg.get("title") or "",       # a pasted link has no name: the
+                     author=spec.get("author") or bg.get("author") or "")        # one the download found is used
+        Path(cap).write_text(caption_ass(named, need), encoding="utf-8")
     glass = None
     if ass:
         gj = Path(ass).with_suffix(".glass.json")
