@@ -60,7 +60,7 @@ def test_too_long_for_plan(monkeypatch, tmp_path):
     work = tmp_path / "w"; work.mkdir()
     with pytest.raises(sfm.SourceFetchError) as e:
         sfm.fetch_source({"url": "https://youtu.be/abc", "platform": "youtube", "max_source_sec": 1800}, "virality", "k", work)
-    assert e.value.code == "SOURCE_TOO_LONG" and "30 минут" in e.value.message
+    assert e.value.code == "SOURCE_TOO_LONG" and "66 мин 40 с, максимум — 30 мин" in e.value.message
 
 
 def test_unsupported(tmp_path):

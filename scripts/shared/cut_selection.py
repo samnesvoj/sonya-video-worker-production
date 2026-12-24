@@ -27,6 +27,7 @@ import unicodedata
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .ads_guard import touches
 from .boundaries import Word, group_sentences, normalize_words
 
 logger = logging.getLogger(__name__)
@@ -235,6 +236,7 @@ class StoryConfig:
     qa_only: bool = False
     editor: bool = False      # LLM editor re-ranks the local pool (scripts/shared/llm_editor.py)
     promo: Optional[Dict[str, Any]] = None   # advertiser spec (scripts/shared/promo.py): conditions → selection
+    ads: Optional[List[Tuple[float, float]]] = None   # ad inserts (scripts/shared/ads_guard.py): never a clip
     # Guide strategies (docs/MODES_SPEC.md §1): qa | story | viral | educational | hooks; "" = qa_only flag rules
     strategy: str = ""
     energy: Optional[List[float]] = None     # loudness z-scores per second (scripts/shared/audio_features.py)
@@ -468,14 +470,14 @@ def select_story_clips(raw_words: Sequence[Dict[str, Any]], max_clips: int,
     cfg = cfg or StoryConfig()
     words, _ = normalize_words(raw_words)
     meta: Dict[str, Any] = {"candidates_version": CANDIDATES_V3, "local_rank_version": LOCAL_RANK_V3,
-                            "params": {k: v for k, v in asdict(cfg).items() if k != "energy"},
+                            "params": {k: v for k, v in asdict(cfg).items() if k not in ("energy", "ads")},
                             "audio_energy": bool(cfg.energy), "llm": {"status": "not_opted_in"}}
     cands = build_story_candidates(words, cfg) if words else []
     meta["candidates"] = len(cands)
     if not cands:
         meta["selection_status"] = "no_candidates" if words else "no_words"
         return [], meta
-    cands = [c for c in cands if not is_promo(c["text"])]
+    cands = [c for c in cands if not is_promo(c["text"]) and not touches(c["start"], c["end"], cfg.ads)]
     brief = ""
     if cfg.promo:
         from .promo import PromoSpec, filter_candidates
@@ -591,7 +593,8 @@ def select_story_clips(raw_words: Sequence[Dict[str, Any]], max_clips: int,
         # «всегда минимум 8» on a short source: whole stories 15–20 s in the gaps (same rules: true sentence
         # start/end, no promo, advertiser conditions), after the longer ones, never overlapping
         short_cfg = replace(cfg, min_duration=SHORT_FILL_MIN_SEC, max_duration=cfg.min_duration)
-        short = [c for c in build_story_candidates(words, short_cfg) if not is_promo(c["text"])]
+        short = [c for c in build_story_candidates(words, short_cfg)
+                 if not is_promo(c["text"]) and not touches(c["start"], c["end"], cfg.ads)]
         if cfg.promo:
             from .promo import PromoSpec, filter_candidates
             short, _ = filter_candidates(short, PromoSpec.from_dict(cfg.promo))

@@ -77,8 +77,14 @@ def _trailer(input_video_path: str, enrichment: Dict[str, Any], params: Dict[str
     if not words:
         raise RuntimeError("ASR_FAILED: no word timestamps - the trailer needs the speech of the film")
     from scripts.shared.profiling import stage
+    # the trailer's writer never reads an ad insert, and no shot is taken from one
+    from scripts.shared import ads_guard
+    ads, _ = ads_guard.find(words, editor=True)
+    if ads:
+        clean_words = [w for w in words if not ads_guard.touches(float(w["start"]), float(w["end"]), ads, 0.05)]
+        words = clean_words or words
     with stage("trailer"):
-        res = pipeline.run(input_video_path, words, str(output_dir), str(output_dir.parent / "trailer_work"), params)
+        res = pipeline.run(input_video_path, words, str(output_dir), str(output_dir.parent / "trailer_work"), params, ads=ads)
     meta = res["meta"]
     return {"clips": res["clips"], "mode": "virality", "warnings": enrichment.get("warnings", []),
             "selection": {"selection": "trailer", "count": len(res["clips"]), "version": meta["version"],
@@ -120,6 +126,12 @@ def _select_and_compose(
                              "boundary_status": "fixed", "source": "fixed_segments",
                              **{k: s[k] for k in ("hook", "keywords", "editor_score", "selection_reason") if k in s}})
         sel = {"selection": "fixed_segments", "count": len(selected)}
+        # the moments stay exactly as asked (no ads_guard.clean); only a NEW hook teaser, which may come from anywhere
+        # in the video, must not be an ad
+        from scripts.shared import hooks
+        if hooks.enabled(params):
+            from scripts.shared import ads_guard
+            enrichment["ad_ranges"], _ = ads_guard.find(words, editor=bool((params.get("story") or {}).get("editor")))
         return _compose(input_video_path, enrichment, selected, output_dir, params, sel), sel
 
     # Desktop: whole stories / question + answer, 20–90 s (cut-local-rank-v3)
@@ -142,17 +154,44 @@ def _select_and_compose(
                 story["energy"] = zscores(loudness_per_second(input_video_path, ffmpeg_bin(), cache))
         except Exception as exc:             # ranking still works on words alone; say so
             logger.warning("[virality] audio energy unavailable: %s", exc)
+    # ad / sponsor inserts of the source never become (part of) a clip - scripts/shared/ads_guard
+    from scripts.shared import ads_guard
+    from scripts.shared.profiling import stage
+    with stage("ads"):
+        ads, ads_meta = ads_guard.find(words, editor=bool(story.get("editor")))
+    if ads:
+        story["ads"] = [list(r) for r in ads]
     if story.get("strategy") == "story" and not params.get("promo"):
         from scripts.shared import story_mode
         if story_mode.enabled():
             from scripts.shared.profiling import stage
             with stage("story_select"):
-                return _story_super(input_video_path, enrichment, params, output_dir, words, story, max_clips)
+                return _story_super(input_video_path, enrichment, params, output_dir, words, story, max_clips,
+                                    ads=ads, ads_meta=ads_meta)
     if params.get("promo"):          # advertiser conditions shape WHICH moments are picked
         story["promo"] = params["promo"]
     from scripts.shared.profiling import stage
+    # «Длина клипов» (≈ N с): a selection attempt with the numbers of the requested length; a video that cannot give
+    # it steps down (≈3 мин → ≈2 мин … → Авто), the clips always come (scripts/shared/clip_length.py)
+    from scripts.shared import clip_length as _cl
+    length_chain = _cl.chain(params)
+    length_used = _cl.SHORT
     with stage("select"):
-        top, selection = select_story_clips(words, max_clips, StoryConfig(**story))
+        for length_try in length_chain:
+            length_used = length_try
+            top, selection = _select_for_length(words, input_video_path, enrichment, params, max_clips, length_try,
+                                                story=story)
+            if top:
+                break
+        if not top and ads and not more:          # nothing outside the ads: never fail over the detector
+            story.pop("ads", None)
+            length_used = _cl.SHORT
+            top, selection = _select_for_length(words, input_video_path, enrichment, params, max_clips, length_used,
+                                                story=story)
+    if length_chain[0] != _cl.SHORT:
+        selection = dict(selection or {}, clip_length=length_chain[0], clip_length_used=length_used)
+        if length_used != length_chain[0]:
+            selection["clip_length_fallback"] = True
     if more:
         selection["more"] = more_clips.report(params, candidates=int(selection.get("candidates") or 0),
                                               dropped=None, picked=len(top))
@@ -166,20 +205,59 @@ def _select_and_compose(
     from scripts.shared.boundaries import BoundaryConfig, refine_segments
     with stage("boundaries"):
         selected = refine_segments(top[:max_clips], words,
-                                   BoundaryConfig(**(params.get("boundaries") or {})))
+                                   BoundaryConfig(**_cl.overlay("boundaries", params.get("boundaries"), length_used)))
+    selected = ads_guard.clean(selected, ads, words, keep_one=not more, meta=ads_meta)
+    if ads:
+        enrichment["ad_ranges"] = ads
+    selection = dict(selection or {}, ads=ads_meta)
     return _compose(input_video_path, enrichment, selected, output_dir, params, selection), selection
 
 
+def _select_for_length(words, input_video_path, enrichment, params, max_clips, length, story=None):
+    """One selection attempt with the numbers of `length` (scripts/shared/clip_length.py): the story selector when
+    `story` is given (the production recipe), else the candidate selector. Returns (segments, selection meta)."""
+    from scripts.shared import clip_length as _cl
+    if story is not None:
+        from scripts.shared.cut_selection import StoryConfig, select_story_clips
+        return select_story_clips(words, max_clips, StoryConfig(**_cl.overlay("story", story, length)))
+    from scripts.shared.cut_selection import CandidateConfig, select_clips
+    return select_clips(words, max_clips, llm_opt_in=params.get("llm") == "on",
+                        cfg=CandidateConfig(**_cl.overlay("candidates", params.get("candidates"), length)))
+
+
 def _story_super(input_video_path: str, enrichment: Dict[str, Any], params: Dict[str, Any], output_dir: Path,
-                 words: List[Dict[str, Any]], story: Dict[str, Any], max_clips: int):
+                 words: List[Dict[str, Any]], story: Dict[str, Any], max_clips: int, ads=None, ads_meta=None):
     """Storytelling (scripts/shared/story_mode.py): Gemini finds finished stories on the transcript, every clip is a
     jump-cut story with the hook line as a teaser in front and a hook title on top; no Gemini = the local picks."""
     from scripts.shared import story_mode as sm
-    cfg = sm.StoryModeConfig(fps=_source_fps(input_video_path))
+    from scripts.shared import ads_guard
+    from scripts.shared import clip_length as _cl
     from scripts.shared import more_clips
     excl = more_clips.exclude_ranges(params) if more_clips.is_more(params) else []
-    segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"),
-                                        use_llm=bool(story.get("editor")), exclude=excl)
+    fps = _source_fps(input_video_path)
+    # «Длина клипов»: the length changes only the story window (min / max seconds of a story); a video that cannot
+    # give it falls back to «Авто» once (one more Gemini pass at most), the clips always come
+    length_chain = [_cl.requested(params)] + ([_cl.SHORT] if _cl.requested(params) != _cl.SHORT else [])
+    length_used = length_chain[0]
+    for length_try in length_chain:
+        length_used = length_try
+        win = _cl.overlay("story", None, length_try)
+        kw = {"min_sec": float(win["min_duration"]), "max_sec": float(win["max_duration"])} if win else {}
+        cfg = sm.StoryModeConfig(fps=fps, **kw)
+        segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"),
+                                            use_llm=bool(story.get("editor")), exclude=excl, ads=ads)
+        if segs:
+            break
+    if not segs and ads and not excl:             # nothing outside the ads: never fail over the detector
+        segs, selection = sm.select_stories(words, max_clips, cfg, energy=story.get("energy"), use_llm=False)
+    segs = ads_guard.clean(segs, ads, words, keep_one=not excl, meta=ads_meta)
+    if ads:
+        enrichment["ad_ranges"] = ads
+    selection = dict(selection or {}, ads=ads_meta or {"status": "off"})
+    if length_chain[0] != _cl.SHORT:
+        selection = dict(selection or {}, clip_length=length_chain[0], clip_length_used=length_used)
+        if length_used != length_chain[0]:
+            selection["clip_length_fallback"] = True
     if excl:
         selection["more"] = more_clips.report(params, candidates=int(selection.get("stories_valid") or 0),
                                               dropped=int(selection.get("more_dropped") or 0), picked=len(segs))
@@ -290,6 +368,8 @@ def _compose(input_video_path: str, enrichment: Dict[str, Any], selected: List[D
         from scripts.shared.profiling import stage
         with stage("hooks_pick"):
             _attach_teasers(input_video_path, enrichment, selected, params, selection)
+        from scripts.shared import ads_guard
+        ads_guard.drop_teasers(selected, enrichment.get("ad_ranges"))   # a hook may come from anywhere in the video
     elif any(s.get("teaser") for s in selected):
         crop = dict(crop, teaser=True)              # storytelling: the story's own hook line (story_mode)
     from scripts.shared import split_filler
@@ -298,8 +378,29 @@ def _compose(input_video_path: str, enrichment: Dict[str, Any], selected: List[D
         crop = dict(crop, bottom_filler=_f)
     if params.get("promo"):
         crop = dict(crop, promo=params["promo"])     # overlay drawn with the subtitles
+    gbg_report: Dict[str, Any] = {}
+    gbg = _gameplay_bg(params, output_dir, gbg_report)        # «Геймплей-фон»: None = the usual layout
+    if gbg:
+        crop = dict(crop, gameplay_bg=gbg)
+    elif gbg_report:                                          # asked, but not available: say why on every clip
+        for seg in selected:
+            seg.update(gbg_report)
     return _compose_tracked(input_video_path, selected, output_dir, crop,
                             enrichment.get("word_timestamps") or [])
+
+
+def _gameplay_bg(params: Dict[str, Any], output_dir: Path, report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """settings.gameplay_bg (the user's gameplay from Discover) -> {"spec", "bg"} once per job, or None. Never raises:
+    a failed background = the usual clip + gameplay_bg_status=failed:<code> (scripts/shared/gameplay_bg.py)."""
+    from scripts.shared import gameplay_bg
+    from scripts.shared.crop.smart_crop_adapter import ffmpeg_bin
+    if str(params.get("clipType") or "").lower() not in ("", "viral", "storytelling", "hooks"):
+        return None
+    cfg = gameplay_bg.prepare(params, output_dir.parent / "cache", ffmpeg_bin(), report)
+    if cfg and (params.get("crop") or {}).get("layout") == "game":
+        report["gameplay_bg_status"] = "failed:layout_game"
+        return None
+    return cfg
 
 
 def _clip_analysis(crop: Dict[str, Any], video: str, start: float, dur: float):
@@ -385,9 +486,10 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
     from scripts.shared.subtitles import subtitles_for_clip
     from scripts.shared.cut_profile import FILL_LAYOUT
 
-    from scripts.shared import split_filler
+    from scripts.shared import split_filler, gameplay_bg
     from scripts.shared.crop.smart_crop_adapter import ffmpeg_bin
     import os
+    gbg = crop.get("gameplay_bg")                      # {"spec", "bg"}: «Геймплей-фон» (wins over bottom_filler)
     filler = crop.get("bottom_filler")
     fit = crop.get("layout") in ("fit", "blur")
     per_clip = crop.get("analysis") == "per_clip" and not fit
@@ -398,6 +500,23 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
     from scripts.shared.profiling import stage
 
     def piece(seg: Dict[str, Any], out: str, start: float, dur: float) -> str:
+        """With «Геймплей-фон»: the gameplay layout; if it cannot be rendered, the SAME clip the usual way (status in seg)."""
+        if gbg:
+            try:
+                return _piece(seg, out, start, dur, {"mode": "gameplay_bg", "top_h": gameplay_bg.HALF})
+            except Exception as exc:                      # noqa: BLE001 - never lose the clip because of the background
+                logger.warning("[virality] gameplay background failed for %s: %s", Path(out).name, str(exc)[:200])
+                st = str(seg.get("gameplay_bg_status") or "")
+                seg["gameplay_bg_status"] = st if st.startswith("failed:") else "failed:render"
+                for k in ("gameplay_bg", "gameplay_bg_top", "subtitle_path", "subtitle_status", "subtitle_burn"):
+                    seg.pop(k, None)
+                try:
+                    Path(out).with_suffix(".top.mp4").unlink()        # the half-made top of the failed try
+                except OSError:
+                    pass
+        return _piece(seg, out, start, dur, filler)
+
+    def _piece(seg: Dict[str, Any], out: str, start: float, dur: float, filler: Optional[Dict[str, Any]]) -> str:
         """Analysis → track → subtitles → render of one interval into ``out`` (a clip, or a clip's hook); the crop /
         subtitle / encoder report goes into ``seg``. Raises when the render fails. ``seg["pieces"]`` (storytelling):
         only those source pieces play, back to back (jump cuts; render_pieces). ``seg["title_top"]``: a title on top
@@ -406,6 +525,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
         cuts = [(float(a), float(d)) for a, d in seg.get("pieces") or []]
         zones: List[List[float]] = []
         cache = crop.get("cache")
+        clip_an = None
         if fit:
             track = fit_track(W, H, dur, "blur" if crop.get("layout") == "blur" else "black")
         elif per_clip:
@@ -448,6 +568,14 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                     "crop_fallback_reason": track["fallback_reason"], "crop_detector": track["detector"],
                     "crop_cache": cache, "source_width": W, "source_height": H,
                     "output_aspect": "9:16", "crop_keyframes": track["keyframes"]})
+        hook_top = None
+        if filler and filler.get("mode") == "gameplay_bg":      # the top window's height follows the source
+            box = gameplay_bg.content_box(ffmpeg_bin(), input_video_path, start, dur, W, H)
+            track = gameplay_bg.top_track(track, W, H, clip_an if per_clip else analysis, start, dur, box)
+            zones = []                                          # text zones of the 9:16 frame mean nothing here
+            seg["gameplay_bg_top"] = track["gbg_top"]
+            filler = dict(filler, top_h=track["out_h"] + gameplay_bg.SUB_DROP)   # where the speech subtitles sit
+            hook_top = track["out_h"] + gameplay_bg.TITLE_DROP
         sub_path = None
         title = seg.get("title_top") or (seg.get("hook") if subs.get("hook", False) else None)
         if cuts:                                   # subtitles live on the cut timeline
@@ -463,7 +591,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                                               (track.get("split") or {}).get("intervals") or track.get("seam")),
                                     avoid=zones,
                                     preset=subs.get("style"), keywords=seg.get("keywords"),
-                                    hook=title or None,
+                                    hook=title or None, hook_top=hook_top,
                                     font=subs.get("font"), promo=crop.get("promo"))
             burn = sm.get("subtitle_status") in ("ok", "promo_only") and bool(subs.get("burn_supported"))
             sm["subtitle_burn"] = ("burned" if burn else
@@ -479,9 +607,20 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                 seg["audio_gain_db"] = clip_gain(ffmpeg_bin(), input_video_path, start, dur)
         gain = seg["audio_gain_db"]
         with stage("clip:render"):
-            return _render_piece(seg, out, start, dur, cuts, track, sub_path, gain)
+            return _render_piece(seg, out, start, dur, cuts, track, sub_path, gain, filler)
 
-    def _render_piece(seg, out, start, dur, cuts, track, sub_path, gain) -> str:
+    def _stack(top: str, out: str, filler, seg, sub_path, start: float) -> bool:
+        """The finished top half (+ speech subtitles) over the bottom half: «Геймплей-фон» or the library filler."""
+        if filler.get("mode") == "gameplay_bg":
+            ok = gameplay_bg.apply(top, out, gbg["bg"], gbg["spec"], seed=f"{gbg['spec']['url']}:{start}",
+                                   ass=sub_path, work_dir=output_dir.parent / "gbg_tmp", ffmpeg=ffmpeg_bin(), report=seg)
+            if not ok:
+                raise RuntimeError("gameplay_bg compose failed: " + str(seg.get("gameplay_bg_status")))
+            return True
+        return split_filler.apply(top, out, filler, seed=f"{input_video_path}:{start}", ass=sub_path, report=seg,
+                                  ffmpeg=ffmpeg_bin())
+
+    def _render_piece(seg, out, start, dur, cuts, track, sub_path, gain, filler) -> str:
         if cuts:
             from scripts.shared.crop.smart_crop_adapter import render_pieces
             fps = float(seg.get("fps") or 30.0)
@@ -489,8 +628,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
             render_pieces(input_video_path, target, cuts, track, start, fps=fps, subtitle_path=None if filler else sub_path,
                           report=seg, audio_gain_db=gain)
             if filler:
-                if split_filler.apply(target, out, filler, seed=f"{input_video_path}:{start}", ass=sub_path, report=seg,
-                                      ffmpeg=ffmpeg_bin()):
+                if _stack(target, out, filler, seg, sub_path, start):
                     os.remove(target)
                 else:
                     os.replace(target, out)
@@ -499,8 +637,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
             tmp = str(Path(out).with_suffix(".top.mp4"))
             render_tracked(input_video_path, tmp, start, dur, track, subtitle_path=None, report=seg, audio_gain_db=gain,
                            freeze_edges=True)
-            if split_filler.apply(tmp, out, filler, seed=f"{input_video_path}:{start}", ass=sub_path, report=seg,
-                                  ffmpeg=ffmpeg_bin()):
+            if _stack(tmp, out, filler, seg, sub_path, start):
                 os.remove(tmp)
             else:
                 os.replace(tmp, out)
@@ -571,6 +708,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
         results = list(pool.map(lambda a: one(*a), enumerate(selected)))
     import shutil
     shutil.rmtree(output_dir.parent / "hooks_tmp", ignore_errors=True)
+    shutil.rmtree(output_dir.parent / "gbg_tmp", ignore_errors=True)
     output_paths: List[str] = [r for r in results if r]
     names = [str(output_dir / f"viral_clip_{i+1:02d}.mp4") for i in range(len(selected))]
     write_selected_segments(str(output_dir), "virality", selected,

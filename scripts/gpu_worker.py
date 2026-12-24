@@ -165,6 +165,17 @@ _CONTENT_TYPES = {
     ".vtt": "text/vtt",
     ".ass": "text/x-ssa",
 }
+NO_CLIPS_MESSAGE = "Не получилось сделать ни одного клипа нормального качества — обработка не списана."
+
+
+def _is_clip_file(f: Path) -> bool:
+    """A deliverable clip / image (not a preview, poster, JSON or subtitle side file)."""
+    ext = f.suffix.lower()
+    if _FILE_TYPES.get(ext, "output") != "output" or ext not in (".mp4", ".mov", ".png", ".jpg"):
+        return False
+    return not (f.stem.endswith("_preview") or f.stem.endswith("_poster"))
+
+
 _FILE_TYPES = {
     ".mp4": "output",
     ".mov": "output",
@@ -1103,12 +1114,17 @@ def process_job(job: dict, worker_id: str) -> None:
                 # handling needed past this point for a compose job.
                 from modes.streamer.runner import compose_one as _streamer_compose_one
                 out_path = str(output_dir / "clip.mp4")
+                segment = dict(params.get("streamer_segment") or {})
                 _streamer_compose_one(
                     input_video_path=str(input_path),
                     output_path=out_path,
-                    segment=params.get("streamer_segment") or {},
+                    segment=segment,
                     crop_hints=params.get("streamer_crop_hints"),
                 )
+                if segment.get("gameplay_bg_status"):    # «Геймплей-фон»: the API reads the «Фон: …» source from this file
+                    from scripts.shared.mode_output import write_selected_segments
+                    write_selected_segments(str(output_dir), "streamer",
+                                            [{k: v for k, v in segment.items() if k not in ("words", "loud")}], [out_path])
                 result = {"clips": [out_path], "mode": "streamer", "warnings": []}
             elif mode == "sonya_gen":
                 runner = get_runner(mode)
@@ -1136,6 +1152,10 @@ def process_job(job: dict, worker_id: str) -> None:
                 logger.warning("[worker] no_new_moments job_id=%s: %s", job_id, exc)
                 _fail(job_id, exc.code, exc.message, retry=False)
                 return
+            if getattr(exc, "code", None) == "WEAK_MOMENTS":   # streamer: only weak filler moments (2026-12-04)
+                logger.warning("[worker] weak_moments job_id=%s: %s", job_id, exc)
+                _fail(job_id, exc.code, exc.message, retry=False)
+                return
             if isinstance(exc, NormalizeError):       # speedfix: a clear message, not hours of CPU libx264
                 logger.error("[worker] normalize_failed job_id=%s: %s", job_id, exc)
                 _fail(job_id, exc.code, exc.message, retry=False)
@@ -1156,6 +1176,12 @@ def process_job(job: dict, worker_id: str) -> None:
         output_files = [f for f in output_dir.rglob("*") if f.is_file()]
         if not output_files:
             _fail(job_id, "NO_OUTPUT_FILES", "Runner produced no output files", retry=False)
+            return
+        if not any(_is_clip_file(f) for f in output_files):
+            # 2026-12-04: every clip failed to render, only selected_segments.json is left — that used to end as
+            # ALL_UPLOADS_FAILED with a retry (another GPU run of the same failure). A clear failure instead: the
+            # DB trigger 025 gives the processing back
+            _fail(job_id, "NO_CLIPS", NO_CLIPS_MESSAGE, retry=False)
             return
 
         # ── 4a. SONYA mini ad banner under the subtitles (per user: params.ad_banner, set by the API) ─

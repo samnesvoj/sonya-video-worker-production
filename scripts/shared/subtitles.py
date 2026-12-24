@@ -158,15 +158,25 @@ def placement(c: Cue, style: SubtitleStyle, play_res: Tuple[int, int], centered,
     else:
         bottom = h - style.margin_v
         top, tag = bottom - band_h, ""
-    for a, b, ytop, ybot in avoid or []:
-        if min(c.end, b) - max(c.start, a) < 0.3 * (c.end - c.start) or ybot < top - 20 or ytop > bottom + 20:
-            continue
-        if ytop - 30 - band_h >= 220:                    # room above the text
-            return "{\\an2\\pos(%d,%d)}" % (w // 2, int(ytop - 30))
-        if ybot + 30 + band_h <= h - 260:                # else below it
-            return "{\\an8\\pos(%d,%d)}" % (w // 2, int(ybot + 30))
-        return "{\\an8\\pos(%d,%d)}" % (w // 2, 240)
-    return tag
+    # every text zone the cue meets (2026-12-05: the game's own subtitles grow from 1 to 3 lines inside one cue —
+    # moving above only the first zone left the cue on top of the later, taller one); after a move up, zones
+    # higher in the frame are checked again
+    need = min(0.3 * (c.end - c.start), 0.3)
+    live = [(ytop, ybot) for a, b, ytop, ybot in avoid or [] if min(c.end, b) - max(c.start, a) >= need]
+    hit = [z for z in live if not (z[1] < top - 20 or z[0] > bottom + 20)]
+    if not hit:
+        return tag
+    ytop, ybot = min(y for y, _ in hit), max(y for _, y in hit)
+    for _ in range(4):
+        above = [z for z in live if not (z[1] < ytop - 30 - band_h - 20 or z[0] > ytop - 30 + 20)]
+        if not above or min(y for y, _ in above) >= ytop:
+            break
+        ytop = min(ytop, min(y for y, _ in above))
+    if ytop - 30 - band_h >= 220:                        # room above the text
+        return "{\\an2\\pos(%d,%d)}" % (w // 2, int(ytop - 30))
+    if ybot + 30 + band_h <= h - 260:                    # else below it
+        return "{\\an8\\pos(%d,%d)}" % (w // 2, int(ybot + 30))
+    return "{\\an8\\pos(%d,%d)}" % (w // 2, 240)
 
 
 def to_ass(cues: List[Cue], style: SubtitleStyle, play_res: Tuple[int, int] = (1080, 1920),

@@ -174,15 +174,15 @@ def fetch_source(sf: Dict[str, Any], mode: str, s3_key: str, work_dir: Path,
         raise SourceFetchError(*classify_error(exc, platform)) from exc
     try:
         dur = _duration(path)
-        if trim and dur is not None and dur > trim + 3:    # keyframe-rounded section came out longer: cut exactly
+        if trim and dur is not None and dur > trim + 1:    # keyframe-rounded section came out longer: cut exactly
             path = url_ingest.trim_file(path, trim)
             dur = _duration(path)
         if dur is None:
             raise SourceFetchError("SOURCE_DURATION_UNKNOWN", "Не удалось определить длительность видео. Попробуйте другую ссылку или загрузите файл.")
-        if dur > cap:
-            mx = cap // 60
-            raise SourceFetchError("SOURCE_TOO_LONG",
-                                   f"Видео длиннее, чем позволяет тариф: {int(dur // 60)} мин, максимум — {mx} {_plural(mx, 'минута', 'минуты', 'минут')}.")
+        # 2026-12-04: a chosen segment of exactly the limit (2623→6223 s) is never refused over keyframe seconds;
+        # whole videos get the same slack as the API — max(3 min, 5 %) — and the refusal says the exact length
+        if not trim and url_ingest.over_cap(dur, cap) or trim and dur > trim + url_ingest.length_tolerance_sec(cap):
+            raise SourceFetchError("SOURCE_TOO_LONG", url_ingest.too_long_message(dur, cap))
         size = os.path.getsize(path)
         dest = work_dir / f"input{Path(path).suffix or '.mp4'}"
         shutil.move(path, dest)

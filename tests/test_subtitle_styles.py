@@ -168,3 +168,35 @@ def test_gradient_is_a_site_choice_and_the_streamer_default(monkeypatch, tmp_pat
     assert style({"subtitleStyle": "minimal"}) == "champagne"
     monkeypatch.setenv("STREAMER_SUB_STYLE", "viral")
     assert style({"subtitleStyle": "viral"}) == "highlight"
+
+
+NEW_SITE_STYLES = ("neon", "blackbox", "comic", "rainbow", "hollow", "fire", "ice", "soft", "bubble")
+
+
+def test_new_site_styles_map_to_presets_and_render():
+    from scripts.shared.cut_profile import SITE_STYLES
+    from scripts.shared.subtitles import Word
+    from scripts.shared.subtitle_styles import PRESETS, to_ass
+    words = [Word(t, 0.5 + i * 0.5, 0.5 + i * 0.5 + 0.45) for i, t in enumerate("это просто невероятный камбэк ребята".split())]
+    for sid in NEW_SITE_STYLES:
+        preset, _font = SITE_STYLES[sid]
+        assert preset in PRESETS, sid
+        ass = to_ass(words, preset, 5.0, keywords=["камбэк"])
+        assert ass.count("Dialogue:") >= len(words) and "Style: Sonya," in ass
+
+
+def test_hollow_rainbow_neon_specials():
+    from scripts.shared.subtitles import Word
+    from scripts.shared.subtitle_styles import to_ass
+    ws = [Word("раз", 0.5, 1.0), Word("два", 1.0, 1.5), Word("три", 1.5, 2.0)]
+    hollow = to_ass(ws, "hollow", 3.0)
+    assert "\\1a&H00&" in hollow and "\\1a&HFF&" in hollow           # spoken word filled, then hollow again
+    rainbow = to_ass(ws, "rainbow", 3.0)
+    assert len({c for c in __import__("re").findall(r"\\c(&H[0-9A-F]{8}&)\\fscx108", rainbow)}) == 3
+    assert "\\blur4" in to_ass(ws, "neon", 3.0)
+    assert "\\blur" not in to_ass(ws, "highlight", 3.0)
+
+
+def test_unknown_site_style_still_falls_back_to_default():
+    from scripts.shared.cut_profile import SITE_STYLES, DEFAULT_STYLE
+    assert SITE_STYLES.get("nope", SITE_STYLES[DEFAULT_STYLE])[0] == "highlight"

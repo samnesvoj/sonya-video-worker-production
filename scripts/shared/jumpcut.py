@@ -103,6 +103,23 @@ def remap_words(words: Sequence[Dict[str, Any]], ps: Sequence[Piece]) -> List[Di
     return out
 
 
+def remap_spans(spans: Sequence[Sequence[float]], ps: Sequence[Piece], offset: float = 0.0) -> List[List[float]]:
+    """[[t0, t1, *rest]] in source time minus ``offset`` (e.g. clip_analysis text zones, relative to the clip
+    start) -> the same spans on the cut timeline; a span crossing removed gaps splits into one per piece.
+    2026-12-05: streamer text zones stayed in source time while subtitles moved to the cut timeline, so after
+    jump cuts our subtitle was placed against the wrong moment of the game's own subtitles (buyer 086bd757)."""
+    out: List[List[float]] = []
+    acc = 0.0
+    for a, d in ps:
+        b = a + d
+        for z in spans:
+            lo, hi = max(offset + float(z[0]), a), min(offset + float(z[1]), b)
+            if hi - lo >= 0.02:
+                out.append([round(acc + lo - a, 3), round(acc + hi - a, 3)] + list(z[2:]))
+        acc += d
+    return sorted(out, key=lambda z: (z[0], z[1]))
+
+
 def cut_points(ps: Sequence[Piece]) -> List[float]:
     """Output times where one piece ends and the next begins."""
     acc, pts = 0.0, []

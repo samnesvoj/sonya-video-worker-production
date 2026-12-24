@@ -14,6 +14,10 @@ contain one.
      any model failure keeps the local regions;
   3. `cut_out(segments, ranges)`: a clip that touches an insert is cut back to end before it (or start after it)
      on a finished phrase when ≥ min seconds remain, else dropped.
+
+profile="general" (every other mode, through scripts/shared/ads_guard.py): the same, but a region needs a call to
+action or an ad formula (ordinary talk about shops / subscriptions / casinos is not an ad), the model reads further back
+and, without a verdict, a hard formula also takes the speech before it.
 """
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 VERSION = "stream-ads-v1"
 PROMPT_VERSION = "stream-ads-check-v1"
+PROMPT_VERSION_GENERAL = "ads-check-general-v4"     # live check 2026-12-23: the lead-in belongs, two inserts stay two
 
 # strong cue: alone it almost always means an ad read (weight 3)
 _STRONG = re.compile(
@@ -45,6 +50,35 @@ _MEDIUM = re.compile(
     r"скин\w*|обмен\w*|продат\w*\s+скин|трейд\w*|рубл\w*|процент\w*|%|бесплатн\w*|ссылк\w*|описани\w*|"
     r"средств\w*|сумм[аеуы]\w*|кошел[её]к\w*|карт[уыа]\s+(банка|сбер|тинькофф)|оформ\w+|покупк\w*|купит\w*|цен[аыу]\b|"
     r"покажу\s+вам|выбираем|указываем|вставляем|нажимаем|готово)")
+
+# ── «general» profile: podcasts, interviews, lectures, vlogs (everything that is not a stream) ──
+# Talk about shops, prices, subscriptions or a casino is ordinary speech there: a region is an ad only when it also
+# holds a call to action or an ad formula.
+_EVIDENCE_HARD = (
+    r"промо-?код",
+    r"ссылк\w*\s+(\w+\s+){0,3}(в\s+описани|в\s+закреп|под\s+(этим\s+)?(видео|роликом|выпуском)|в\s+шапке)",
+    r"(?<!\w)erid(?!\w)",
+    r"(спонсор|партн[её]р)\w*\s+(этого\s+|нашего\s+|сегодняшнего\s+)?(выпуска|видео|ролика|канала|стрима|подкаста)",
+    r"на\s+правах\s+рекламы")
+_EVIDENCE_SOFT = (
+    r"(?<!\w)(переходи(те)?|регистрируй(ся|тесь)|зарегистрируйтесь|скачивай(те)?|скачайте|заказывай(те)?|закажите|"
+    r"оформляй(те)?|оформите|покупайте|пополняйте|забирай(те)?|отсканируй(те)?)(?!\w)",
+    r"(при\s+поддержке|наш\w*\s+(спонсор|партн[её]р)|спонсор\s+сегодня|спешу\s+вас\s+обрадовать|работаем\s+с\s+ними)",
+    r"по\s+(моей|нашей|этой)\s+ссылке|по\s+ссылке\s+(ниже|внизу)",
+    r"фрибет\w*|фриспин\w*|бонус\w*\s+(\w+\s+){0,2}(на\s+)?(первы\w+\s+)?(депозит|пополнени)")
+_HARD = [re.compile("(?i)" + p) for p in _EVIDENCE_HARD]
+_SOFT = [re.compile("(?i)" + p) for p in _EVIDENCE_SOFT]
+GENERAL_BAR = 5.0         # «все ссылки оставили в описании» alone is already an ad formula
+# an integration ENDS with its call, its story («я весь год езжу на…») has no cue words: the model reads this far
+# back; without a verdict a hard formula also takes this much speech before it
+GENERAL_CONTEXT_BEFORE = 100.0
+GENERAL_LEAD_SEC = 45.0
+
+
+def evidence(text: str) -> Tuple[int, int]:
+    """(distinct hard formulas, distinct soft calls) in a text: the «general» profile's proof of an ad."""
+    return sum(1 for p in _HARD if p.search(text)), sum(1 for p in _SOFT if p.search(text))
+
 
 WINDOW_SEC = 30.0
 BAR = 6.0                 # window weight that makes an ad candidate (e.g. one strong + three medium)
@@ -116,7 +150,8 @@ def local_regions(words, window: float = WINDOW_SEC, bar: float = BAR) -> List[D
         regions.append({"start": round(float(words[f].start), 3), "end": round(float(info[k][3]), 3),
                         "first": f, "last": info[k][1],
                         "weight": sum(x[4] for x in info[s:k + 1]), "strong": sum(x[5] for x in info[s:k + 1]),
-                        "text": " ".join(x[6] for x in info[s:k + 1])[:1200]})
+                        "text": " ".join(x[6] for x in info[s:k + 1])[:1200],
+                        "full_text": " ".join(x[6] for x in info[s:k + 1])})
         i = k + 1
     return regions
 
@@ -130,26 +165,40 @@ SYSTEM = ("Ты проверяешь расшифровку записи стр�
           "Отвечай только JSON.")
 
 
-def check_messages(regions: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+SYSTEM_GENERAL = ("Ты проверяешь расшифровку видео (подкаст, интервью, лекция, влог, шоу): есть ли в фрагменте РЕКЛАМНАЯ "
+                  "или СПОНСОРСКАЯ вставка — зрителю предлагают что-то купить, скачать, заказать, перейти по ссылке, "
+                  "ввести промокод, называют спонсора выпуска. Обычный разговор о покупках, ценах, подписках, "
+                  "сервисах, бизнесе или казино, рассказ из жизни и мнение БЕЗ призыва к зрителю — НЕ реклама. "
+                  "Рекламная вставка часто начинается РАНЬШЕ первого названия бренда — с подводки: вопрос, загадка, "
+                  "игра, «а что главное в…» или история из жизни, которая ведёт к рекламируемому продукту. first — "
+                  "первая фраза этой подводки, last — последняя фраза призыва. Если реклама отвечает на вопрос, загадку "
+                  "или раунд игры, first — там, где объявляют и задают вопрос, а не где звучит ответ. Обычный разговор выпуска до подводки "
+                  "и после призыва не включай. На каждый id есть ответ; если внутри фрагмента ДВЕ отдельные вставки, а "
+                  "между ними обычный разговор, верни две записи с этим id и разговор между ними не захватывай. "
+                  "Ты не придумываешь время — только номера фраз. Отвечай только JSON.")
+
+
+def check_messages(regions: List[Dict[str, Any]], system: str = SYSTEM) -> List[Dict[str, str]]:
     items = [{"id": f"r{i}", "phrases": [f"{k}) {t[:220]}" for k, (_, t) in enumerate(r["phrases"])]}
              for i, r in enumerate(regions)]
     user = ("Фрагменты:\n" + json.dumps(items, ensure_ascii=False) +
             "\n\nВерни JSON: {\"regions\": [{\"id\": str, \"ad\": bool, \"first\": int (номер первой фразы рекламы), "
             "\"last\": int (номер последней фразы рекламы), \"brand\": \"что рекламируют, до 4 слов\"}]} — для КАЖДОГО.")
-    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def _context_phrases(words, sents, r, pad: float = 25.0) -> List[Tuple[Tuple[int, int], str]]:
+def _context_phrases(words, sents, r, pad: float = 25.0, before: Optional[float] = None) -> List[Tuple[Tuple[int, int], str]]:
     out = []
     for a, b in sents:
-        if words[b].end < r["start"] - pad or words[a].start > r["end"] + pad:
+        if words[b].end < r["start"] - (pad if before is None else before) or words[a].start > r["end"] + pad:
             continue
         out.append(((a, b), " ".join(w.text.strip() for w in words[a:b + 1])))
     return out
 
 
 def detect(raw_words: Sequence[Dict[str, Any]], *, editor: bool = False, chat: Optional[Callable[..., Any]] = None,
-           budget_rub: float = 1.0, rub_per_usd: float = 100.0, words=None) -> Tuple[List[Tuple[float, float]], Dict[str, Any]]:
+           budget_rub: float = 1.0, rub_per_usd: float = 100.0, words=None,
+           profile: str = "stream") -> Tuple[List[Tuple[float, float]], Dict[str, Any]]:
     """-> ([(start, end), ...] ad ranges in source seconds, meta)."""
     if words is None:
         from .boundaries import normalize_words
@@ -157,7 +206,12 @@ def detect(raw_words: Sequence[Dict[str, Any]], *, editor: bool = False, chat: O
     meta: Dict[str, Any] = {"version": VERSION, "llm": {"status": "off"}}
     if not words:
         return [], dict(meta, regions=[], ranges=[])
-    regs = local_regions(words)
+    general = profile == "general"
+    if general:
+        regs = [r for r in local_regions(words, bar=GENERAL_BAR) if any(evidence(r["full_text"]))]
+        meta["profile"] = profile
+    else:
+        regs = local_regions(words)
     meta["local_regions"] = [{k: r[k] for k in ("start", "end", "weight", "strong")} for r in regs]
     if not regs:
         return [], dict(meta, regions=[], ranges=[])
@@ -165,20 +219,21 @@ def detect(raw_words: Sequence[Dict[str, Any]], *, editor: bool = False, chat: O
     if editor and regs:
         sents = _sents(words)
         for r in regs[:12]:
-            r["phrases"] = _context_phrases(words, sents, r)
-        msgs = check_messages(regs[:12])
+            r["phrases"] = _context_phrases(words, sents, r, before=GENERAL_CONTEXT_BEFORE if general else None)
+        msgs = check_messages(regs[:12], SYSTEM_GENERAL if general else SYSTEM)
         chars = sum(len(m["content"]) for m in msgs)
         est = round((chars / 2.5 * 0.5 + (60 * len(regs) + 200) * 3.0) / 1e6 * rub_per_usd, 3)
-        meta["llm"] = {"status": "skipped_budget", "forecast_rub": est, "prompt_version": PROMPT_VERSION}
+        version = PROMPT_VERSION_GENERAL if general else PROMPT_VERSION
+        meta["llm"] = {"status": "skipped_budget", "forecast_rub": est, "prompt_version": version}
         if est <= budget_rub:
             try:
                 if chat is None:
                     from . import llm_provider
                     chat = llm_provider.chat_json
-                res = chat(msgs, prompt_version=PROMPT_VERSION, opt_in=True, timeout=90.0,
+                res = chat(msgs, prompt_version=version, opt_in=True, timeout=90.0,
                            extra={"reasoning": {"effort": "low"}})
                 tel = res.telemetry() if hasattr(res, "telemetry") else {}
-                meta["llm"] = dict(tel, status="ok", forecast_rub=est, prompt_version=PROMPT_VERSION)
+                meta["llm"] = dict(tel, status="ok", forecast_rub=est, prompt_version=version)
                 if tel.get("input_tokens") is not None:
                     meta["llm"]["cost_rub_estimate"] = round((float(tel["input_tokens"]) * 0.5 + float(
                         tel.get("output_tokens") or 0) * 3.0) / 1e6 * rub_per_usd, 4)
@@ -188,22 +243,39 @@ def detect(raw_words: Sequence[Dict[str, Any]], *, editor: bool = False, chat: O
                     v = verdicts.get(f"r{i}") if i < 12 else None
                     if v is None:
                         final.append(dict(r, source="local (no verdict)"))
-                    elif v["ad"]:
+                    elif (v["spans"] if general else v["ad"]):      # a later «no» entry never cancels a «yes»
                         ph = r["phrases"]
-                        a = ph[max(0, min(len(ph) - 1, v["first"]))][0][0]
-                        b = ph[max(0, min(len(ph) - 1, v["last"]))][0][1]
-                        if b < a:
-                            a, b = r["first"], r["last"]
-                        # the model's span, never smaller than the local cue run (cues are hard evidence)
-                        a, b = min(a, r["first"]), max(b, r["last"])
-                        final.append(dict(r, first=a, last=b, start=round(float(words[a].start), 3),
-                                          end=round(float(words[b].end), 3), source="editor", brand=v["brand"]))
-                    elif r["strong"] >= STRONG_KEEP:
+                        spans = []
+                        for first, last in (v["spans"] if general else [(v["first"], v["last"])]):
+                            a = ph[max(0, min(len(ph) - 1, first))][0][0]
+                            b = ph[max(0, min(len(ph) - 1, last))][0][1]
+                            spans.append((a, b) if b >= a else (r["first"], r["last"]))
+                        # never smaller than the local cue run (cues are hard evidence): a span that meets it takes
+                        # it in; if none meets it, it stays as a span of its own
+                        meets = [a <= r["last"] and b >= r["first"] for a, b in spans]
+                        if len(spans) == 1:
+                            spans = [(min(spans[0][0], r["first"]), max(spans[0][1], r["last"]))]
+                        else:
+                            spans = [(min(a, r["first"]), max(b, r["last"])) if m else (a, b)
+                                     for (a, b), m in zip(spans, meets)]
+                            if not any(meets):
+                                spans.append((r["first"], r["last"]))
+                        for a, b in spans:
+                            final.append(dict(r, first=a, last=b, start=round(float(words[a].start), 3),
+                                              end=round(float(words[b].end), 3), source="editor", brand=v["brand"]))
+                    elif (evidence(r["full_text"])[0] >= 2) if general else (r["strong"] >= STRONG_KEEP):
                         final.append(dict(r, source="local strong (editor: no)"))
             except Exception as exc:                   # never let the check kill the run: keep the local regions
                 meta["llm"] = {"status": "error", "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                               "prompt_version": PROMPT_VERSION}
+                               "prompt_version": version}
                 final = [dict(r, source="local (editor error)") for r in regs]
+    if general:
+        sents = _sents(words)
+        for r in final:
+            if r["source"] in ("local", "local (no verdict)", "local (editor error)") and evidence(r["full_text"])[0]:
+                lead = [words[a].start for a, _ in sents if r["start"] - GENERAL_LEAD_SEC <= words[a].start < r["start"]]
+                if lead:
+                    r["start"] = round(float(lead[0]), 3)
     ranges = merge([(r["start"], r["end"]) for r in final])
     meta["regions"] = [{"start": r["start"], "end": r["end"], "source": r["source"], "brand": r.get("brand", ""),
                         "text": r["text"][:200]} for r in final]
@@ -224,7 +296,9 @@ def _parse(text: str, n: int) -> Dict[str, Dict[str, Any]]:
             f, l = int(x.get("first", 0)), int(x.get("last", 0))
         except (TypeError, ValueError):
             f, l = 0, 0
-        out[x["id"]] = {"ad": x.get("ad") is True, "first": f, "last": l, "brand": str(x.get("brand") or "")[:40]}
+        v = {"ad": x.get("ad") is True, "first": f, "last": l, "brand": str(x.get("brand") or "")[:40]}
+        spans = out.get(x["id"], {}).get("spans", []) + ([(f, l)] if v["ad"] else [])
+        out[x["id"]] = dict(v, spans=spans)          # «stream» reads the last entry, «general» every ad span
     return out
 
 

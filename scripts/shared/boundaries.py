@@ -51,6 +51,12 @@ class BoundaryConfig:
     min_duration: float = 5.0
     max_duration: float = 90.0
     overlap_tolerance: float = 0.5  # seconds of overlap tolerated between clips
+    # «≈ N с» (owner 2026-12-23): length is a TARGET, not a hard number. The end is moved to a phrase / sentence
+    # edge inside target ± target_tol; when the window holds none, to the nearest word edge (never mid-word).
+    target_duration: Optional[float] = None   # seconds; None = use the length the selector picked
+    snap_tol: float = 0.0           # 0 = old behaviour (off); e.g. 0.2 = ±20 % around the (selector) length
+    target_tol: float = 0.25        # window for a fixed target_duration (±25 %)
+    phrase_pause: float = 0.30      # a gap this long after a word counts as a phrase edge (0.7 = sentence)
 
     def to_dict(self) -> Dict[str, float]:
         return asdict(self)
@@ -157,6 +163,59 @@ def _with_rolls(first: int, last: int, words: Sequence[Word], cfg: BoundaryConfi
     return max(0.0, s), e
 
 
+_DANGLING = {"и", "а", "но", "да", "или", "что", "чтобы", "как", "если", "когда", "потому", "в", "на", "с", "к", "по",
+             "о", "об", "от", "до", "из", "за", "для", "не", "то", "это", "же", "ну", "вот", "так", "ведь"}
+
+
+def end_strength(words: Sequence[Word], i: int, cfg: BoundaryConfig) -> float:
+    """How good word i is as the LAST word of a clip: 3 = sentence end (full stop or a >=0.7 s pause),
+    2 = phrase edge (pause >= phrase_pause), 1 = comma-like, 0 = plain word; -1.5 if it hangs on a conjunction."""
+    w = words[i]
+    gap = words[i + 1].start - w.end if i + 1 < len(words) else 9.0
+    if _SENTENCE_END.search(w.text) or gap >= cfg.pause_sec - EPS or i + 1 == len(words):
+        st = 3.0
+    elif gap >= cfg.phrase_pause - EPS:
+        st = 2.0
+    elif w.text.rstrip("\"'»”)]").endswith((",", ";", ":", "—", "-")):
+        st = 1.0
+    else:
+        st = 0.0
+    if st < 3.0 and re.sub(r"[^\w]", "", w.text).lower() in _DANGLING:
+        st -= 1.5
+    return st
+
+
+def pick_end(first: int, last: int, words: Sequence[Word], cfg: BoundaryConfig, reasons: List[str]) -> int:
+    """Last word of the clip: a sentence / phrase edge inside the length window, else the nearest word edge.
+    Whole words only, so a word is never cut and the last phrase is finished."""
+    def dur(i: int) -> float:
+        s, e = _with_rolls(first, i, words, cfg, [])
+        return e - s
+
+    if cfg.target_duration:
+        t, tol = float(cfg.target_duration), cfg.target_tol
+    else:
+        t, tol = dur(last), cfg.snap_tol
+    lo, hi = max(cfg.min_duration, t * (1 - tol)), min(cfg.max_duration, t * (1 + tol))
+    hi = max(hi, lo)
+    inside = []
+    for i in range(first, len(words)):
+        d = dur(i)
+        if d > hi + EPS:
+            break
+        if d >= lo - EPS:
+            inside.append(i)
+    if inside:
+        scale = max(t * tol, 1e-3)
+        best = max(inside, key=lambda i: (end_strength(words, i, cfg) - 0.9 * abs(dur(i) - t) / scale, -i))
+        reasons.append("end_on_phrase_edge" if end_strength(words, best, cfg) >= 2 else "end_on_word_edge_no_pause_in_window")
+        return best
+    # nothing fits the window: the nearest word edge to the target (speech ended early / one huge word)
+    best = min(range(first, len(words)), key=lambda i: (abs(dur(i) - t), i))
+    reasons.append("end_on_nearest_word_edge")
+    return best
+
+
 def refine_interval(sem_start: float, sem_end: float, words: Sequence[Word],
                     groups: Sequence[Tuple[int, int]], cfg: BoundaryConfig) -> Refined:
     if sem_end < sem_start:
@@ -185,6 +244,9 @@ def refine_interval(sem_start: float, sem_end: float, words: Sequence[Word],
     def dur(f: int, l: int) -> float:
         s, e = _with_rolls(f, l, words, cfg, [])
         return e - s
+
+    if cfg.target_duration or cfg.snap_tol > 0:
+        last = pick_end(first, last, words, cfg, reasons)
 
     # min duration: grow forward by whole words, then backward
     while dur(first, last) < cfg.min_duration - EPS:

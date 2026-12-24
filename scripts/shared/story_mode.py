@@ -28,6 +28,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import ads_guard
 from .boundaries import Word, normalize_words
 
 logger = logging.getLogger(__name__)
@@ -678,7 +679,8 @@ def _ask_windows(wins: List[List[Dict[str, Any]]], cfg: StoryModeConfig, chat: C
 
 def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Optional[StoryModeConfig] = None,
                    chat: Optional[Callable[..., Any]] = None, energy: Optional[Sequence[float]] = None,
-                   use_llm: bool = True, exclude: Optional[Sequence[Tuple[float, float]]] = None
+                   use_llm: bool = True, exclude: Optional[Sequence[Tuple[float, float]]] = None,
+                   ads: Optional[Sequence[Tuple[float, float]]] = None
                    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """-> (segments best first, meta). Never raises on a model problem: falls back to the local storytelling picks.
     exclude («Ещё клипы»): [(start, end)] already delivered; a story > 30 % inside one is not offered again."""
@@ -694,6 +696,8 @@ def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Opt
     sents = sentences(words)
     # long sources open with a montage of later moments: the model would take it for a story
     usable = [s for s in sents if not (words[-1].end >= cfg.skip_intro_min_source and s["start"] < cfg.skip_intro_sec)]
+    # ad inserts are never shown to the model; plan() cannot build a story across a sentence that was not sent
+    usable = [s for s in usable if not ads_guard.touches(s["start"], s["end"], ads)]
     segs: List[Dict[str, Any]] = []
     if use_llm and usable:
         if chat is None:
@@ -740,7 +744,7 @@ def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Opt
     if segs:
         meta["selection_method"] = "gemini_stories"
     else:
-        segs = _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl)
+        segs = _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl, ads)
         meta["selection_method"] = "local_story"
     meta["selection_status"] = "ok" if segs else "no_candidates"
     meta["selected"] = [{"start": s["start"], "end": s["end"], "body_sec": s["body_sec"], "watch": s.get("editor_score"),
@@ -749,16 +753,18 @@ def select_stories(raw_words: Sequence[Dict[str, Any]], max_clips: int, cfg: Opt
     return segs, meta
 
 
-def _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl=None) -> List[Dict[str, Any]]:
+def _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl=None, ads=None) -> List[Dict[str, Any]]:
     """No model: the previous storytelling picks (cut_selection "story" strategy, local ranking) + pause jump cuts."""
     from .cut_selection import StoryConfig, select_story_clips
     top, smeta = select_story_clips(raw_words, max_clips, StoryConfig(strategy="story", energy=list(energy) if energy else None,
                                                                       min_duration=cfg.min_sec, max_duration=cfg.max_sec,
                                                                       exclude=[list(r) for r in excl] if excl else None,
-                                                                      fresh_only=bool(excl)))
+                                                                      fresh_only=bool(excl),
+                                                                      ads=[list(r) for r in ads] if ads else None))
     meta["local"] = {k: smeta.get(k) for k in ("candidates", "selection_method", "selection_status")}
     starts = {round(s["start"], 3): s["id"] for s in sents}
     ends = {round(s["end"], 3): s["id"] for s in sents}
+    clean_ids = {s["id"] for s in sents if not ads_guard.touches(s["start"], s["end"], ads)} if ads else None
     out = []
     for t in top:
         a, b = round(float(t["start"]), 3), round(float(t["start"]) + float(t["duration"]), 3)
@@ -767,7 +773,7 @@ def _local(raw_words, words, sents, max_clips, cfg, energy, meta, excl=None) -> 
         if si is None or ei is None or ei < si:
             continue
         got, _ = plan({"start": si, "end": ei, "cut": [], "hook": None, "title": "", "watch": 100.0},
-                      words, sents, replace_min(cfg), energy)
+                      words, sents, replace_min(cfg), energy, clean_ids)
         if len(got) != 1:
             continue
         seg = got[0]
