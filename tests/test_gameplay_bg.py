@@ -214,6 +214,19 @@ def test_fetch_caches_by_url(tmp_path):
     assert calls == ["https://youtu.be/abc"] and a["path"] == b["path"] and a["title"] == "T" and 5.5 < a["duration"] < 6.5
 
 
+@pytest.mark.skipif(not HAS_LIBASS, reason="needs ffmpeg")
+def test_bars_of_the_gameplay_itself_are_cropped(tmp_path):
+    p = tmp_path / "pillar.mp4"
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=202x360:rate=30", "-t", "4", "-vf",
+                    "pad=640:360:219:0:black", "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p", str(p)], check=True)
+    bg = g.fetch(g.normalize({"url": "https://youtu.be/bars"}), tmp_path / "c", FFMPEG, download=lambda s, d: (str(p), {}))
+    x, y, w, h = bg["box"]
+    assert (y, h) == (0, 360) and 216 <= x <= 222 and 196 <= w <= 206
+    cmd = g.build_cmd("ffmpeg", "t.mp4", bg["path"], "o.mp4", 3.0, {"ss": 0, "loops": 0}, None, None, "f", top_h=608,
+                      bg_box=bg["box"])
+    assert f"[1:v]crop={w}:{h}:{x}:{y},scale=1080:1312" in cmd[cmd.index("-filter_complex") + 1]
+
+
 def test_fetch_rejects_too_long_and_garbage(tmp_path, monkeypatch):
     spec = g.normalize({"url": "https://youtu.be/abc"})
     monkeypatch.setattr(g, "MAX_DURATION_S", 2)
