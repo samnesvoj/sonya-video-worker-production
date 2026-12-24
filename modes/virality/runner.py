@@ -568,10 +568,14 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                     "crop_fallback_reason": track["fallback_reason"], "crop_detector": track["detector"],
                     "crop_cache": cache, "source_width": W, "source_height": H,
                     "output_aspect": "9:16", "crop_keyframes": track["keyframes"]})
-        if filler and filler.get("mode") == "gameplay_bg":      # the speaker's half is 1080x960: 9:8 around the face
-            track = gameplay_bg.top_track(track, W, H, gameplay_bg.face_center_y(clip_an if per_clip else analysis, start, dur))
+        hook_top = None
+        if filler and filler.get("mode") == "gameplay_bg":      # the top window's height follows the source
+            box = gameplay_bg.content_box(ffmpeg_bin(), input_video_path, start, dur, W, H)
+            track = gameplay_bg.top_track(track, W, H, clip_an if per_clip else analysis, start, dur, box)
             zones = []                                          # text zones of the 9:16 frame mean nothing here
-            seg["gameplay_bg_top"] = "wrap" if track.get("gbg_wrap") else "fit" if track.get("layout") == "fit" else "9x8"
+            seg["gameplay_bg_top"] = track["gbg_top"]
+            filler = dict(filler, top_h=track["out_h"] + gameplay_bg.SUB_DROP)   # where the speech subtitles sit
+            hook_top = track["out_h"] + gameplay_bg.TITLE_DROP
         sub_path = None
         title = seg.get("title_top") or (seg.get("hook") if subs.get("hook", False) else None)
         if cuts:                                   # subtitles live on the cut timeline
@@ -587,7 +591,7 @@ def _compose_tracked(input_video_path: str, selected: List[Dict[str, Any]], outp
                                               (track.get("split") or {}).get("intervals") or track.get("seam")),
                                     avoid=zones,
                                     preset=subs.get("style"), keywords=seg.get("keywords"),
-                                    hook=title or None,
+                                    hook=title or None, hook_top=hook_top,
                                     font=subs.get("font"), promo=crop.get("promo"))
             burn = sm.get("subtitle_status") in ("ok", "promo_only") and bool(subs.get("burn_supported"))
             sm["subtitle_burn"] = ("burned" if burn else

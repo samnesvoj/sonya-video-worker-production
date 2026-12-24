@@ -925,13 +925,9 @@ def track_graph(track: Dict[str, Any]) -> str:
         if track.get("caption_blur"):
             from .crop_v5 import caption_blur_graph
             vf = caption_blur_graph(track["caption_blur"]) + "," + vf
-    if track.get("gbg_wrap"):
-        # «Геймплей-фон», a layout the 9:8 window cannot follow: the whole 9:16 picture, scaled to the half's height, on a
-        # blurred copy of itself -> 1080x960 (nothing is cut)
-        h = 960
-        vf = (f"{vf},split=2[wa][wb];[wa]scale={OUTPUT_WIDTH}:{h}:force_original_aspect_ratio=increase,"
-              f"crop={OUTPUT_WIDTH}:{h},gblur=sigma=28,eq=brightness=-0.12:saturation=0.85[wbg];"
-              f"[wb]scale=-2:{h}:flags=lanczos[wfg];[wbg][wfg]overlay=(W-w)/2:0,setsar=1")
+    if track.get("box"):                                  # «Геймплей-фон»: black bars baked into the source go first
+        bx, by, bw, bh = track["box"]
+        vf = f"crop={bw}:{bh}:{bx}:{by},{vf}"
     return vf
 
 

@@ -1,7 +1,7 @@
 """«Геймплей-фон» (owner 2026-12-19): the talking clip on top, a «залипательное» gameplay video below (retention trick).
 
-Frame 1080x1920: top 1080x960 = the speaker (9:8 crop of the source around the face — the face is never cut),
-bottom 1080x960 = the user's gameplay (cover-crop of the middle), the clip's own speech is the only sound, the speech
+Frame 1080x1920: the top window = the source at full width, its height following the source (top_track; a face is
+never cut), the rest = the user's gameplay (cover-crop of the middle), the clip's own speech is the only sound, the speech
 subtitles sit on the seam, a small grey line «Фон: <название> · <автор>, <платформа>» sits at the bottom edge of the gameplay.
 
 The user picks the gameplay in Discover; the site sends settings.gameplay_bg = {url, caption, title, author, platform}.
@@ -35,7 +35,7 @@ MAX_DURATION_S = int(os.environ.get("SONYA_GBG_MAX_DURATION_S", "900"))        #
 MAX_BYTES = int(os.environ.get("SONYA_GBG_MAX_MB", "700")) * 1024 * 1024
 MAX_HEIGHT = 1080
 SECTION_S = 600                  # a longer video (typical: an hour of Subway Surfers) -> only this many seconds are fetched
-MAX_SOURCE_S = int(os.environ.get("SONYA_GBG_MAX_SOURCE_S", str(4 * 3600)))     # …and only from videos up to 4 h
+MAX_SOURCE_S = int(os.environ.get("SONYA_GBG_MAX_SOURCE_S", str(12 * 3600)))    # …and only from videos up to 12 h
 CAPTION_COLOR = "FFFFFF"         # white, drawn OVER the gameplay at CAPTION_ALPHA (owner 2026-12-19: «поверх, полупрозрачным»)
 CAPTION_ALPHA = 0x66             # ASS alpha of the text: 0x00 opaque … 0xFF invisible; 0x66 = 60 % visible
 CAPTION_OUTLINE_ALPHA = 0xB0     # thin dark rim (itself translucent): keeps white letters readable on a near-white gameplay
@@ -227,6 +227,8 @@ def _download(spec: Mapping[str, Any], dest_dir: Path) -> Tuple[str, Dict[str, A
     dur = info.get("duration")
     section = section_plan(dur, url)
     size = info.get("filesize") or info.get("filesize_approx")
+    if size and section:                              # only that part is fetched: judge its share, not the whole video
+        size = size * section[1] / float(dur)
     if size and size > MAX_BYTES:
         raise GameplayBgError("too_big")
     try:
@@ -300,55 +302,160 @@ def segment_plan(bg_duration: float, need: float, seed: Any) -> Dict[str, float]
     return split_filler.segment_plan(bg_duration, need, seed)
 
 
-# ── the speaker's half: 9:8 crop instead of cutting a 9:16 crop in two ─────────────────────────────────
+# ── the top window: its height follows the source (owner 2026-12-24 «выглядит не адаптивно») ────────────────────
 
-def _window_9x8(W_: int, H_: int) -> Tuple[int, int]:
-    """Largest exact 9:8 window (9m x 8m, m even) inside the source."""
-    m = min(W_ // 9, H_ // 8)
-    m -= m % 2
-    m = max(2, m)
-    return 9 * m, 8 * m
+LANDSCAPE = 1.2                  # W/H from here on: a wide source
+WINDOW_H = 1000                  # one speaker in a wide source: a face-following window, 52 % of the frame (never a zoom)
+TALL_H = 1152                    # vertical source: 60 % of the frame
+SQUARE_MAX_H = 1200              # a source that is not taller than this at 1080 wide is shown whole
+SUB_DROP = 215                   # speech subtitles end just above top window + this: both lines sit on the gameplay
+TITLE_DROP = 260                 # a clip title sits under the subtitles, never on the speaker's picture
+FACE_MIN_SCORE = 0.7
 
 
-def face_center_y(analysis: Optional[Mapping[str, Any]], start: float, dur: float) -> Optional[float]:
-    """Median vertical centre (source px) of the first face in the clip's samples; None without faces."""
-    ys = []
-    for s in (analysis or {}).get("samples", []):
-        if start - 0.5 <= s.get("t", -1e9) <= start + dur + 0.5 and s.get("faces"):
-            b = s["faces"][0]
-            ys.append(float(b[1]) + float(b[3]) / 2.0)
-    if not ys:
+def _even(v: float) -> int:
+    return max(2, int(round(v / 2.0)) * 2)
+
+
+def face_samples(analysis: Optional[Mapping[str, Any]], start: float, dur: float) -> List[Tuple[float, List[List[float]]]]:
+    """[(clip time, [faces])] of the clip. The per-clip analysis (meta.start) is already in clip time; the whole-source
+    one is in source time."""
+    an = analysis or {}
+    off = 0.0 if (an.get("meta") or {}).get("start") is not None else float(start)
+    out = []
+    for s in an.get("samples", []):
+        t = float(s.get("t", -1e9)) - off
+        if -0.5 <= t <= dur + 0.5:
+            out.append((t, [f for f in s.get("faces") or [] if len(f) < 5 or f[4] >= FACE_MIN_SCORE]))
+    return out
+
+
+def content_box(ffmpeg: str, video: str, start: float, dur: float, W_: int, H_: int) -> Tuple[int, int, int, int]:
+    """(x, y, w, h) of the picture without black bars baked into the source; the whole frame when unsure. Only
+    SYMMETRIC bars count (a dark side of a scene is not a bar), over the whole clip (reset=0: the widest picture wins)."""
+    full = (0, 0, int(W_), int(H_))
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-ss", f"{max(0.0, start):.3f}", "-t", f"{dur:.3f}",
+                            "-skip_frame", "nokey", "-i", video, "-an", "-vf", "cropdetect=limit=24:round=2:reset=0:skip=0",
+                            "-f", "null", "-"], capture_output=True, text=True, timeout=120)
+        found = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
+        if not found:
+            return full
+        w, h, x, y = (int(v) for v in found[-1])
+    except Exception:                                      # noqa: BLE001 - bars are a cosmetic, never a failure
+        return full
+    bx, bw, by, bh = 0, int(W_), 0, int(H_)
+    if W_ - w >= 0.04 * W_ and w >= 0.25 * W_ and abs(x - (W_ - w - x)) <= 0.02 * W_:
+        bx, bw = x, w
+    if H_ - h >= 0.04 * H_ and h >= 0.4 * H_ and abs(y - (H_ - h - y)) <= 0.02 * H_:
+        by, bh = y, h
+    return bx, by, bw, bh
+
+
+def _whole(track: Mapping[str, Any], W_: int, H_: int, box: Tuple[int, int, int, int]) -> Dict[str, Any]:
+    """The whole picture, full width: the window takes exactly the source's aspect, so nothing is cut and there are
+    no bars."""
+    bx, by, bw, bh = box
+    out = {k: track.get(k) for k in ("crop_version", "crop_status", "fallback_reason", "detector", "cuts", "webcam_source")}
+    out.update(layout="fit", background="black", source_width=int(W_), source_height=int(H_), output_aspect="9:16",
+               keyframes=[], shots=[], out_h=_even(W * bh / float(bw)), gbg_top="whole")
+    if box != (0, 0, W_, H_):
+        out["box"] = [bx, by, bw, bh]
+    return out
+
+
+def _x_at(keys: List[List[float]], t: float) -> float:
+    if t <= keys[0][0]:
+        return keys[0][1]
+    for (t0, v0), (t1, v1) in zip(keys, keys[1:]):
+        if t0 <= t < t1:
+            return v0 + (v1 - v0) * (t - t0) / (t1 - t0) if t1 > t0 else v1
+    return keys[-1][1]
+
+
+def _speaker_window(track: Mapping[str, Any], W_: int, box: Tuple[int, int, int, int],
+                    samples: List[Tuple[float, List[List[float]]]]) -> Optional[Dict[str, Any]]:
+    """A wide source with ONE talking head through the whole clip: a WINDOW_H window that follows the tracker's path.
+    None (-> the whole frame) unless every condition holds: one face, big enough to be the picture's subject, and never
+    leaving the window."""
+    bx, by, bw, bh = box
+    if track.get("layout") in ("game", "fit") or track.get("tpl") or not track.get("keyframes") or not track.get("crop_w"):
         return None
-    ys.sort()
-    return ys[len(ys) // 2]
+    seen = [(t, f) for t, f in samples if f]
+    if not samples or len(seen) < 0.7 * len(samples):
+        return None
+    if sum(1 for _, f in seen if sum(1 for b in f if b[2] >= 0.04 * bw) >= 2) > 0.05 * len(seen):
+        return None                                        # two people in the picture
+    main = [(t, max(f, key=lambda b: b[2] * b[3])) for t, f in seen]
+    widths = sorted(b[2] for _, b in main)
+    if widths[len(widths) // 2] < 0.07 * bw:
+        return None                                        # a small webcam / a wide shot: the frame is the subject
+    ww = min(_even(bh * W / float(WINDOW_H)), bw)
+    cw = int(track["crop_w"])
+    keys = [[t, int(max(bx, min(bx + bw - ww, round(x + cw / 2.0 - ww / 2.0)))) // 2 * 2] for t, x in track["keyframes"]]
+    cut = sum(1 for t, b in main if not (_x_at(keys, t) - 0.05 * b[2] <= b[0] and b[0] + b[2] <= _x_at(keys, t) + ww + 0.05 * b[2]))
+    if cut > 0.02 * len(main):
+        return None
+    out = dict(track, crop_w=ww, crop_h=bh, y=by, keyframes=keys, out_h=WINDOW_H, gbg_top="speaker")
+    for k in ("closeup", "split", "caption_blur", "seam"):
+        out.pop(k, None)
+    return out
 
 
-def top_track(track: Dict[str, Any], src_w: int, src_h: int, face_y: Optional[float] = None) -> Dict[str, Any]:
-    """The crop track of the 1080x960 speaker half. A plain moving crop (the usual case) becomes a 9:8 window on the SAME
-    horizontal path, so the face stays in frame and no zoom is added; vertically a landscape source has no slack (full
-    height) and a portrait source is placed on the face. Anything the 9:8 window cannot follow safely (game / fit /
-    closeup / split / caption-blur layouts, a portrait source without a found face) is rendered as the usual 9:16 picture
-    and set, whole, on a blurred copy of itself («gbg_wrap») — slower to read, but nothing is ever cut."""
-    if track.get("layout") == "fit":              # the user's own «fit» choice: the whole frame, scaled into the half
-        return dict(track, out_h=HALF)
-    plain = (track.get("layout") not in ("game", "fit") and not track.get("closeup") and not track.get("split")
-             and not track.get("caption_blur") and not track.get("tpl") and track.get("keyframes")
-             and track.get("crop_w") and track.get("crop_h"))
-    if not plain:
-        return dict(track, gbg_wrap=True)
-    ww, wh = _window_9x8(int(src_w), int(src_h))
-    slack = int(src_h) - wh
-    if slack <= 2:
-        y = 0
-    elif face_y is not None:
-        y = int(max(0, min(slack, face_y - 0.40 * wh))) // 2 * 2
-    elif slack <= 0.06 * src_h:
-        y = slack // 2 // 2 * 2
-    else:
-        return dict(track, gbg_wrap=True)
-    cw, max_x = int(track["crop_w"]), int(src_w) - ww
-    keys = [[t, int(max(0, min(max_x, round(x + cw / 2.0 - ww / 2.0)))) // 2 * 2] for t, x in track["keyframes"]]
-    return dict(track, crop_w=ww, crop_h=wh, y=y, keyframes=keys, out_h=HALF, gbg_top=True)
+def _tall_window(track: Mapping[str, Any], box: Tuple[int, int, int, int],
+                 samples: List[Tuple[float, List[List[float]]]]) -> Optional[Dict[str, Any]]:
+    """A vertical source: full width, TALL_H high, placed so that every face (with hair and chin) stays inside."""
+    bx, by, bw, bh = box
+    wh = min(_even(bw * TALL_H / float(W)), bh)
+    faces = [b for _, f in samples for b in f if b[2] >= 0.08 * bw]
+    if not faces or track.get("layout") == "game":
+        return None
+    tops = sorted(b[1] - 0.35 * b[3] for b in faces)
+    bottoms = sorted(b[1] + 1.1 * b[3] for b in faces)
+    k = int(0.02 * (len(faces) - 1))                       # a single detector glitch does not move the window
+    top, bottom = max(float(by), tops[k]), min(float(by + bh), bottoms[len(faces) - 1 - k])
+    lo, hi = max(float(by), bottom - wh), min(float(by + bh - wh), top)
+    if lo > hi + 1:
+        return None
+    centres = sorted(b[1] + b[3] / 2.0 for b in faces)
+    y = int(max(lo, min(hi, centres[len(centres) // 2] - 0.40 * wh))) // 2 * 2
+    return {**{k_: track.get(k_) for k_ in ("crop_version", "crop_status", "fallback_reason", "detector", "cuts",
+                                            "source_width", "source_height", "webcam_source")},
+            "layout": track.get("layout") if track.get("layout") != "fit" else "person", "output_aspect": "9:16",
+            "crop_w": bw, "crop_h": wh, "y": y, "keyframes": [[0.0, bx], [1.0, bx]], "shots": [], "out_h": TALL_H,
+            "gbg_top": "tall"}
+
+
+def top_track(track: Dict[str, Any], src_w: int, src_h: int, analysis: Optional[Mapping[str, Any]] = None,
+              start: float = 0.0, dur: float = 0.0, box: Optional[Tuple[int, int, int, int]] = None) -> Dict[str, Any]:
+    """The crop track of the top window; its "out_h" says how high that window is (the gameplay takes the rest).
+
+    * wide source, one talking head  -> a face-following window (WINDOW_H);
+    * wide source, anything else (two people, a wide shot, a game, a screen) -> the whole frame, full width;
+    * square-ish source             -> the whole frame;
+    * vertical source               -> TALL_H around the faces; without a safe place for them the whole picture on a
+                                       blurred copy of itself ("gbg_wrap")."""
+    W_, H_ = int(src_w), int(src_h)
+    box = tuple(box) if box else (0, 0, W_, H_)
+    bx, by, bw, bh = box
+    samples = face_samples(analysis, start, dur)
+    natural = W * bh / float(bw)
+    if bw / float(bh) >= LANDSCAPE:
+        if track.get("layout") != "fit":
+            win = _speaker_window(track, W_, box, samples)
+            if win:
+                return win
+        return _whole(track, W_, H_, box)
+    if natural <= SQUARE_MAX_H:
+        return _whole(track, W_, H_, box)
+    if track.get("layout") == "fit":                       # the user's own «fit»: the whole frame inside the window
+        return dict(track, out_h=TALL_H, gbg_top="fit", **({"box": list(box)} if box != (0, 0, W_, H_) else {}))
+    win = _tall_window(track, box, samples)
+    if win:
+        return win
+    out = _whole(track, W_, H_, box)
+    out.update(out_h=TALL_H, gbg_top="wrap", background="blur")
+    return out
 
 
 # ── composing ───────────────────────────────────────────────────────────────────────────────────────────
@@ -364,9 +471,10 @@ def _ass_filter(path: str, fontsdir: str) -> str:
 
 def build_cmd(ffmpeg: str, top_clip: str, bg: str, out: str, need: float, plan: Mapping[str, float],
               ass: Optional[str], cap_ass: Optional[str], fontsdir: str, enc: Optional[List[str]] = None,
-              glass_mask: Optional[str] = None) -> List[str]:
+              glass_mask: Optional[str] = None, top_h: int = HALF) -> List[str]:
     pre = ["-stream_loop", str(int(plan["loops"]))] if plan.get("loops") else []
-    g = (f"[1:v]scale={W}:{HALF}:force_original_aspect_ratio=increase,crop={W}:{HALF},setsar=1,fps=30[b];"
+    bot = H - int(top_h)
+    g = (f"[1:v]scale={W}:{bot}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{bot},setsar=1,fps=30[b];"
          f"[0:v]setsar=1,fps=30[t];[t][b]vstack=inputs=2[v0]")
     tail = "[v0]"
     if glass_mask and ass:
@@ -383,12 +491,15 @@ def build_cmd(ffmpeg: str, top_clip: str, bg: str, out: str, need: float, plan: 
 
 def apply(top_clip: str, out: str, bg: Mapping[str, Any], spec: Mapping[str, Any], *, seed: Any, ass: Optional[str],
           work_dir: Path, ffmpeg: str, report: Dict[str, Any], enc: Optional[List[str]] = None) -> bool:
-    """top_clip (1080x960, speech audio, no burned subtitles) + the background -> out (1080x1920). The speech subtitles
-    (ass, written for the seam) and the grey source line are burned in the same pass. False (and report says why) on failure."""
+    """top_clip (1080 x its window height, speech audio, no burned subtitles) + the background -> out (1080x1920). The
+    speech subtitles (ass, written for the seam) and the grey source line are burned in the same pass. False (and report says why) on failure."""
     from scripts.shared.subtitle_styles import FONTS_DIR
     ffprobe = _ffprobe_of(ffmpeg)
     try:
-        need = _probe(ffprobe, top_clip)["duration"]
+        head = _probe(ffprobe, top_clip)
+        need, top_h = head["duration"], head["height"]
+        if not 0 < top_h < H:
+            raise ValueError("bad top window")
         plan = segment_plan(float(bg["duration"]), need, seed)
     except Exception as exc:                              # noqa: BLE001
         report["gameplay_bg_status"] = f"failed:probe_{type(exc).__name__}"
@@ -410,7 +521,7 @@ def apply(top_clip: str, out: str, bg: Mapping[str, Any], spec: Mapping[str, Any
             glass.write_text(glass_mask_ass(json.loads(gj.read_text(encoding="utf-8"))), encoding="utf-8")
     cwd = str(Path(ass).parent) if ass else None
     cmd = build_cmd(ffmpeg, top_clip, str(bg["path"]), out, need, plan, str(Path(ass).resolve()) if ass else None, cap,
-                    str(FONTS_DIR), enc, glass.name if glass else None)
+                    str(FONTS_DIR), enc, glass.name if glass else None, top_h=top_h)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=max(300, int(need * 12)))
     except subprocess.TimeoutExpired:
@@ -429,7 +540,7 @@ def apply(top_clip: str, out: str, bg: Mapping[str, Any], spec: Mapping[str, Any
     report["gameplay_bg_status"] = STATUS_OK
     report["gameplay_bg"] = {"url": spec["url"], "title": spec.get("title") or bg.get("title") or "",
                              "author": spec.get("author") or bg.get("author") or "", "platform": spec["platform"],
-                             "start_s": plan["ss"], "caption": bool(spec.get("caption", True))}
+                             "start_s": plan["ss"], "caption": bool(spec.get("caption", True)), "top_h": top_h}
     return True
 
 

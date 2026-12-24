@@ -166,7 +166,7 @@ def test_real_render_without_a_game_is_a_face_window(tmp_path, monkeypatch, stre
     bg = tmp_path / "bg.mp4"
     _ff("-f", "lavfi", "-i", "testsrc2=size=540x960:rate=30", "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(bg))
     out, seg, _ = _run(tmp_path, monkeypatch, stream, bg, game=False)
-    assert seg["gameplay_bg_status"] == "ok" and seg["gameplay_bg_top"] in ("9x8", "wrap")
+    assert seg["gameplay_bg_status"] == "ok" and seg["gameplay_bg_top"] == "speaker"
     v = [s for s in _probe(out)["streams"] if s["codec_type"] == "video"][0]
     assert (v["width"], v["height"]) == (1080, 1920)
 
